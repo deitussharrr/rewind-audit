@@ -4,19 +4,34 @@ RewindAudit makes product promises auditable. It puts a claim rail, code evidenc
 
 ## Quickstart
 
+In one terminal, from `rewind-audit/`:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r backend\requirements-dev.txt
+Copy-Item .env.example .env
+uvicorn backend.main:app --reload --port 8000
+```
+
+In another terminal:
+
 ```powershell
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000). Use **Instant Replay** to load the checked-in sample, or start the backend at `http://localhost:8000` and choose **Run live audit**. Live requests use `POST /audit`; network, HTTP, or response-parse failures fall back to `/replay.json`.
+Open [http://localhost:3000](http://localhost:3000). Use **Instant Replay** to load the checked-in sample. Expand **Audit input** to edit the specification and implementation, then choose **Run live audit**. Live requests use `POST /audit`; missing provider credentials trigger the deterministic backend fixture, and network or invalid API responses fall back to `/replay.json`.
+
+To run a real model-backed audit, set `AUDIT_API_KEY` in `.env` and configure `AUDIT_API_URL` / `AUDIT_MODEL` if using a different OpenAI-compatible provider. Submitted spec and source text is sent to that configured provider; never paste credentials or code you are not authorized to share. Without a provider key, the app still runs end-to-end using the deterministic fixture.
 
 Verify the frontend:
 
 ```powershell
-npm run lint
-npm run build
+pytest backend\tests\test_audit.py
+npm --prefix frontend run lint
+npm --prefix frontend run build
 ```
 
 ## Architecture
@@ -26,7 +41,7 @@ npm run build
 - `public/replay.json` mirrors `../backend/fixtures/sample_case.json` and is served as a static offline fixture.
 - `../AGENTS.md` is the shared source of truth for the API contract and stack.
 
-The UI consumes `AuditReport` (`case_title`, `drift_score`, `claims`) and `ClaimAudit` (`claim_id`, `statement`, `verdict`, `confidence`, `evidence_quote`, `patch_diff`). The optional backend API key belongs in backend environment configuration, never in the browser.
+The UI consumes `AuditReport` (`case_title`, `drift_score`, `claims`) and `ClaimAudit` (`claim_id`, `statement`, `verdict`, `confidence`, `evidence_quote`, `patch_diff`). The FastAPI backend validates provider output, restricts browser CORS, emits `X-Used-Fixture`, and provides `/healthz`; the API key remains server-side. Deployments exposed beyond local development should add authentication and rate limiting at the edge.
 
 ## Devpost demo script (2–4 minutes)
 

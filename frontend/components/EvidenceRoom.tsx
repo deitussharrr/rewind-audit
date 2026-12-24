@@ -101,6 +101,8 @@ export default function EvidenceRoom() {
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState("");
   const [source, setSource] = useState<"Replay" | "Live audit">("Replay");
+  const [specification, setSpecification] = useState("");
+  const [implementation, setImplementation] = useState("");
 
   const selectedClaim = useMemo(
     () => report?.claims.find((claim) => claim.claim_id === selectedId) ?? report?.claims[0],
@@ -116,6 +118,8 @@ export default function EvidenceRoom() {
       const data = (await response.json()) as AuditReport;
       setReport(data);
       setSelectedId(data.claims[0]?.claim_id ?? "");
+      setSpecification(data.claims.map((claim) => `${claim.claim_id}: ${claim.statement}`).join("\n"));
+      setImplementation(data.claims.map((claim) => `${claim.claim_id}: ${claim.evidence_quote}\n${claim.patch_diff}`).join("\n\n"));
       setSource("Replay");
       setMessage("Instant replay loaded");
     } catch (error) {
@@ -132,20 +136,25 @@ export default function EvidenceRoom() {
       const response = await fetch("http://localhost:8000/audit", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ case_title: "Checkout v2 — release candidate audit" }),
+        body: JSON.stringify({
+          case_title: report?.case_title ?? "RewindAudit review",
+          specification,
+          implementation,
+        }),
       });
       const data = await parseReport(response);
       setReport(data);
       setSelectedId(data.claims[0]?.claim_id ?? "");
-      setSource("Live audit");
-      setMessage("Live audit complete");
+      const usedFixture = response.headers.get("X-Used-Fixture") === "true";
+      setSource(usedFixture ? "Replay" : "Live audit");
+      setMessage(usedFixture ? "Backend fixture replay loaded" : "Live audit complete");
     } catch {
       await loadReplay();
       setMessage("Backend unavailable — deterministic replay loaded");
     } finally {
       setLoading(false);
     }
-  }, [loadReplay]);
+  }, [implementation, loadReplay, report?.case_title, specification]);
 
   useEffect(() => {
     void loadReplay();
@@ -229,6 +238,24 @@ export default function EvidenceRoom() {
           </div>
           <div className="flex items-center gap-2 text-[11px] text-slate-500"><Clock3 size={13} /> {source === "Live audit" ? "Just audited" : "Replay fixture"} <ChevronDown size={13} /></div>
         </div>
+
+        <details className="group mb-4 rounded-xl border border-white/[0.07] bg-[#111116]/70">
+          <summary className="flex cursor-pointer list-none items-center justify-between px-4 py-3 text-xs font-medium text-slate-300">
+            <span className="flex items-center gap-2"><FileCode2 size={14} className="text-[#a88cff]" /> Audit input <span className="text-[10px] font-normal text-slate-500">Edit spec and implementation before running live analysis</span></span>
+            <ChevronDown size={14} className="text-slate-500 transition group-open:rotate-180" />
+          </summary>
+          <div className="grid gap-3 border-t border-white/[0.06] p-4 md:grid-cols-2">
+            <label className="space-y-2 text-[10px] font-semibold uppercase tracking-[0.1em] text-slate-500">
+              Specification
+              <textarea value={specification} onChange={(event) => setSpecification(event.target.value)} maxLength={50000} rows={7} className="w-full resize-y rounded-lg border border-white/[0.08] bg-[#09090d] p-3 font-mono text-[11px] font-normal normal-case leading-relaxed tracking-normal text-slate-300 outline-none focus:border-[#7f5af0]/60" placeholder="Paste the requirements to verify." />
+            </label>
+            <label className="space-y-2 text-[10px] font-semibold uppercase tracking-[0.1em] text-slate-500">
+              Implementation evidence
+              <textarea value={implementation} onChange={(event) => setImplementation(event.target.value)} maxLength={200000} rows={7} className="w-full resize-y rounded-lg border border-white/[0.08] bg-[#09090d] p-3 font-mono text-[11px] font-normal normal-case leading-relaxed tracking-normal text-slate-300 outline-none focus:border-[#7f5af0]/60" placeholder="Paste the code or evidence to inspect." />
+            </label>
+            <p className="text-[10px] leading-relaxed text-slate-600 md:col-span-2">Live audit sends these fields to the API configured for this installation. Do not include secrets or code you are not permitted to share.</p>
+          </div>
+        </details>
 
         <div className="grid min-h-[550px] overflow-hidden rounded-xl border border-white/[0.08] bg-[#0e0e13]/90 lg:grid-cols-[270px_minmax(0,1fr)_246px]">
           <aside className="border-b border-white/[0.07] bg-[#111116]/75 lg:border-b-0 lg:border-r">
