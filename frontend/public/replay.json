@@ -1,0 +1,38 @@
+{
+  "case_title": "Checkout v2 — release candidate audit",
+  "drift_score": 42,
+  "claims": [
+    {
+      "claim_id": "claim-001",
+      "statement": "The checkout endpoint requires an authenticated user.",
+      "verdict": "VERIFIED",
+      "confidence": 0.98,
+      "evidence_quote": "Depends on: [authorizeUser, loadCart]",
+      "patch_diff": "+ router.post('/checkout', authorizeUser, loadCart, createOrder)"
+    },
+    {
+      "claim_id": "claim-002",
+      "statement": "The cart total is recalculated from current product prices.",
+      "verdict": "DRIFTED",
+      "confidence": 0.94,
+      "evidence_quote": "const total = cart.items.reduce((sum, item) => sum + item.price * item.quantity, 0)",
+      "patch_diff": "- const total = cart.items.reduce((sum, item) => sum + item.price * item.quantity, 0)\n+ const total = cart.items.reduce((sum, item) => sum + item.snapshotPrice * item.quantity, 0)"
+    },
+    {
+      "claim_id": "claim-003",
+      "statement": "Failed payment attempts are retried up to three times.",
+      "verdict": "UNSUPPORTED",
+      "confidence": 0.88,
+      "evidence_quote": "Payment gateway call returns an error; no retry policy is configured.",
+      "patch_diff": "+ const payment = await gateway.charge(order)"
+    },
+    {
+      "claim_id": "claim-004",
+      "statement": "Guest checkout preserves the shopper's email for order updates.",
+      "verdict": "ABSTAINED",
+      "confidence": 0.31,
+      "evidence_quote": "Guest checkout flow delegates contact persistence to an external identity provider.",
+      "patch_diff": "  const customer = await identityProvider.resolve(session)"
+    }
+  ]
+}
