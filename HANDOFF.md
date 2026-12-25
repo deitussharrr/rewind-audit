@@ -37,3 +37,7 @@ uvicorn backend.main:app --reload --port 8000
 ```
 
 Then open `http://localhost:3000` and verify the **Run live audit** request, replay fallback, and `X-Used-Fixture` response header.
+
+## UI Polish Pass
+
+The Evidence Room now uses a restrained engineering-tool layout with a compact utility bar, selectable replay/live cases, readable claim cards, syntax-colored patch diffs, evidence and abstention callouts, and telemetry that reflects `X-Used-Fixture`. The `/audit` request and response contract and `/replay.json` fixture mirror remain unchanged.

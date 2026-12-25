@@ -3,12 +3,10 @@
 import {
   Activity,
   ArrowDownToLine,
-  ArrowRight,
   Check,
   ChevronDown,
   CircleHelp,
   CircleX,
-  Clock3,
   Copy,
   FileCode2,
   GitCompareArrows,
@@ -17,7 +15,6 @@ import {
   RotateCcw,
   ShieldCheck,
   Sparkles,
-  X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
@@ -38,24 +35,18 @@ type AuditReport = {
   claims: ClaimAudit[];
 };
 
-const verdictStyles: Record<Verdict, { label: string; className: string }> = {
-  VERIFIED: { label: "Verified", className: "border-emerald-500/25 bg-emerald-500/10 text-emerald-300" },
-  DRIFTED: { label: "Drifted", className: "border-rose-500/25 bg-rose-500/10 text-rose-300" },
-  UNSUPPORTED: { label: "Unsupported", className: "border-amber-500/25 bg-amber-500/10 text-amber-300" },
-  ABSTAINED: { label: "Abstained", className: "border-slate-500/30 bg-slate-500/10 text-slate-300" },
-};
-
-const verdictIcons: Record<Verdict, typeof ShieldCheck> = {
-  VERIFIED: ShieldCheck,
-  DRIFTED: CircleX,
-  UNSUPPORTED: CircleHelp,
-  ABSTAINED: CircleHelp,
+const verdictStyles: Record<Verdict, { color: string; icon: typeof ShieldCheck }> = {
+  VERIFIED: { color: "text-emerald-300", icon: ShieldCheck },
+  DRIFTED: { color: "text-rose-300", icon: CircleX },
+  UNSUPPORTED: { color: "text-amber-300", icon: CircleHelp },
+  ABSTAINED: { color: "text-slate-300", icon: CircleHelp },
 };
 
 async function parseReport(response: Response): Promise<AuditReport> {
   if (!response.ok) {
     throw new Error(`Audit API returned ${response.status}`);
   }
+
   const value: unknown = await response.json();
   const validVerdicts: Verdict[] = ["VERIFIED", "DRIFTED", "UNSUPPORTED", "ABSTAINED"];
   if (
@@ -92,15 +83,54 @@ async function parseReport(response: Response): Promise<AuditReport> {
   ) {
     throw new Error("Audit API returned an invalid report");
   }
+
   return value as AuditReport;
+}
+
+function DiffPreview({ patch }: { patch: string }) {
+  const lines = patch.split(/\r?\n/);
+
+  return (
+    <div className="overflow-hidden rounded-lg border border-white/[0.08] bg-[#090b10]">
+      <div className="flex items-center gap-2 border-b border-white/[0.08] px-4 py-2.5">
+        <span className="text-[11px] font-medium text-slate-400">Suggested patch</span>
+        <span className="ml-auto font-mono text-[10px] text-slate-600">diff</span>
+      </div>
+      <div className="overflow-x-auto py-2 font-mono text-xs leading-6">
+        {lines.map((line, index) => {
+          const kind = line.startsWith("+") ? "add" : line.startsWith("-") ? "remove" : line.startsWith("@@") ? "hunk" : "context";
+          const styles = {
+            add: "bg-emerald-400/[0.08] text-emerald-200",
+            remove: "bg-rose-400/[0.08] text-rose-200",
+            hunk: "bg-violet-400/[0.08] text-violet-200",
+            context: "text-slate-400",
+          }[kind];
+          const marker = kind === "add" || kind === "remove" ? line[0] : kind === "hunk" ? "@@" : " ";
+          const content = kind === "add" || kind === "remove" ? line.slice(1) : line;
+
+          return (
+            <div key={`${index}-${line}`} className={`grid min-w-max grid-cols-[3rem_1.5rem_1fr] pr-4 ${styles}`}>
+              <span className="select-none border-r border-white/[0.06] pr-3 text-right text-slate-600">{index + 1}</span>
+              <span className="select-none px-2 text-center">{marker}</span>
+              <pre className="whitespace-pre">{content || " "}</pre>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
 }
 
 export default function EvidenceRoom() {
   const [report, setReport] = useState<AuditReport | null>(null);
+  const [replayReport, setReplayReport] = useState<AuditReport | null>(null);
+  const [liveReport, setLiveReport] = useState<AuditReport | null>(null);
   const [selectedId, setSelectedId] = useState("");
   const [loading, setLoading] = useState(false);
-  const [message, setMessage] = useState("");
-  const [source, setSource] = useState<"Replay" | "Live audit">("Replay");
+  const [notice, setNotice] = useState("");
+  const [noticeTone, setNoticeTone] = useState<"info" | "warning" | "error">("info");
+  const [source, setSource] = useState<"fixture" | "live">("fixture");
+  const [copied, setCopied] = useState(false);
   const [specification, setSpecification] = useState("");
   const [implementation, setImplementation] = useState("");
 
@@ -109,21 +139,29 @@ export default function EvidenceRoom() {
     [report, selectedId],
   );
 
-  const loadReplay = useCallback(async () => {
+  const showNotice = (text: string, tone: "info" | "warning" | "error" = "info") => {
+    setNotice(text);
+    setNoticeTone(tone);
+  };
+
+  const loadReplay = useCallback(async (): Promise<boolean> => {
     setLoading(true);
-    setMessage("");
+    setNotice("");
     try {
       const response = await fetch("/replay.json", { cache: "no-store" });
       if (!response.ok) throw new Error(`Replay returned ${response.status}`);
       const data = (await response.json()) as AuditReport;
       setReport(data);
+      setReplayReport(data);
       setSelectedId(data.claims[0]?.claim_id ?? "");
       setSpecification(data.claims.map((claim) => `${claim.claim_id}: ${claim.statement}`).join("\n"));
       setImplementation(data.claims.map((claim) => `${claim.claim_id}: ${claim.evidence_quote}\n${claim.patch_diff}`).join("\n\n"));
-      setSource("Replay");
-      setMessage("Instant replay loaded");
+      setSource("fixture");
+      setCopied(false);
+      return true;
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Could not load replay");
+      showNotice(error instanceof Error ? error.message : "Could not load replay", "error");
+      return false;
     } finally {
       setLoading(false);
     }
@@ -131,7 +169,7 @@ export default function EvidenceRoom() {
 
   const runAudit = useCallback(async () => {
     setLoading(true);
-    setMessage("");
+    setNotice("");
     try {
       const response = await fetch("http://localhost:8000/audit", {
         method: "POST",
@@ -143,14 +181,20 @@ export default function EvidenceRoom() {
         }),
       });
       const data = await parseReport(response);
+      const usedFixture = response.headers.get("X-Used-Fixture") === "true";
       setReport(data);
       setSelectedId(data.claims[0]?.claim_id ?? "");
-      const usedFixture = response.headers.get("X-Used-Fixture") === "true";
-      setSource(usedFixture ? "Replay" : "Live audit");
-      setMessage(usedFixture ? "Backend fixture replay loaded" : "Live audit complete");
+      setSource(usedFixture ? "fixture" : "live");
+      if (!usedFixture) setLiveReport(data);
+      setCopied(false);
+      showNotice(
+        usedFixture ? "The API returned fixture data; replay mode is active." : "Live audit complete.",
+        usedFixture ? "warning" : "info",
+      );
     } catch {
-      await loadReplay();
-      setMessage("Backend unavailable — deterministic replay loaded");
+      const restored = await loadReplay();
+      if (restored) showNotice("Audit unavailable; deterministic replay loaded.", "warning");
+      else showNotice("Audit failed and the replay fixture could not be loaded.", "error");
     } finally {
       setLoading(false);
     }
@@ -164,9 +208,11 @@ export default function EvidenceRoom() {
     if (!selectedClaim) return;
     try {
       await navigator.clipboard.writeText(selectedClaim.patch_diff);
-      setMessage("Patch copied to clipboard");
+      setCopied(true);
+      showNotice("Patch copied to clipboard.");
     } catch {
-      setMessage("Clipboard access is unavailable in this browser");
+      setCopied(false);
+      showNotice("Clipboard access is unavailable in this browser.", "error");
     }
   };
 
@@ -177,189 +223,298 @@ export default function EvidenceRoom() {
     link.href = url;
     link.download = "rewind-audit-report.json";
     link.click();
-    URL.revokeObjectURL(url);
-    setMessage("Audit report exported");
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    showNotice("Audit report exported.");
+  };
+
+  const switchCase = (value: string) => {
+    if (value === "fixture") {
+      void loadReplay();
+    } else if (liveReport) {
+      setReport(liveReport);
+      setSelectedId(liveReport.claims[0]?.claim_id ?? "");
+      setSource("live");
+      setCopied(false);
+      showNotice("Live audit result restored.");
+    }
   };
 
   const driftScore = report?.drift_score ?? 0;
 
   return (
-    <main className="min-h-screen px-5 pb-10 pt-5 text-sm text-slate-200 md:px-8">
-      <header className="mx-auto flex max-w-[1440px] items-center justify-between border-b border-white/[0.07] pb-5">
-        <div className="flex items-center gap-3">
-          <div className="grid size-9 place-items-center rounded-xl bg-[#7f5af0]/15 text-[#a88cff]">
-            <RotateCcw size={19} />
-          </div>
-          <div>
-            <div className="font-semibold tracking-tight text-white">rewind<span className="text-[#a88cff]">audit</span></div>
-            <div className="text-[11px] text-slate-500">EVIDENCE ROOM <span className="px-1">/</span> BUILD 0.9.4</div>
-          </div>
-        </div>
-        <div className="flex items-center gap-3">
-          <div className="hidden items-center gap-2 rounded-full border border-white/[0.08] bg-white/[0.025] px-3 py-1.5 text-xs text-slate-400 sm:flex">
-            <span className={`size-1.5 rounded-full ${source === "Live audit" ? "bg-emerald-400" : "bg-[#7f5af0]"}`} />
-            {source === "Live audit" ? "Live connection" : "Replay mode"}
-          </div>
-          <button onClick={exportReport} disabled={!report} className="flex items-center gap-2 rounded-lg border border-white/10 px-3.5 py-2 text-xs font-medium text-slate-300 transition hover:border-white/20 hover:text-white disabled:opacity-40">
-            <ArrowDownToLine size={14} /> Export JSON
-          </button>
-        </div>
-      </header>
-
-      <section className="mx-auto max-w-[1440px] pt-8">
-        <div className="mb-7 flex flex-wrap items-end justify-between gap-5">
-          <div>
-            <div className="mb-2 flex items-center gap-2 text-[11px] font-medium uppercase tracking-[0.16em] text-[#aa91ff]">
-              <Sparkles size={13} /> Spec-to-code verification
+    <main className="min-h-screen px-4 pb-8 pt-4 text-[13px] text-slate-200 sm:px-6 lg:px-8">
+      <div className="mx-auto max-w-[1440px]">
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-4">
+          <div className="flex min-w-0 flex-1 items-center gap-4">
+            <div className="flex shrink-0 items-center gap-2.5">
+              <div className="grid size-8 place-items-center rounded-lg border border-[#7f5af0]/30 bg-[#7f5af0]/[0.12] text-[#b6a1ff]">
+                <RotateCcw size={16} />
+              </div>
+              <div className="font-semibold tracking-tight text-white">
+                rewind<span className="text-[#a88cff]">audit</span>
+              </div>
             </div>
-            <h1 className="text-2xl font-semibold tracking-tight text-white md:text-[30px]">One source of truth. <span className="text-slate-500">The evidence.</span></h1>
-            <p className="mt-2 text-sm text-slate-400">Trace every promise back to the code that ships.</p>
+            <label className="flex min-w-0 max-w-[440px] items-center gap-2 border-l border-white/[0.08] pl-4 text-[11px] text-slate-500">
+              CASE
+              <span className="relative min-w-0">
+                <select
+                  aria-label="Case switcher"
+                  value={source === "live" && liveReport ? "live" : "fixture"}
+                  onChange={(event) => switchCase(event.target.value)}
+                  className="max-w-full appearance-none truncate rounded-md border border-white/[0.09] bg-[#10131a] py-2 pl-2.5 pr-8 text-xs text-slate-200 outline-none transition hover:border-white/20 focus:border-[#7f5af0]/60"
+                >
+                  <option value="fixture">Replay fixture · {replayReport?.case_title ?? "Loading…"}</option>
+                  {liveReport && <option value="live">Live result · {liveReport.case_title}</option>}
+                </select>
+                <ChevronDown size={13} className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500" />
+              </span>
+            </label>
           </div>
-          <div className="flex items-center gap-2">
-            <button onClick={() => void loadReplay()} disabled={loading} className="flex items-center gap-2 rounded-lg border border-white/10 bg-white/[0.025] px-3.5 py-2.5 text-xs font-medium text-slate-300 transition hover:bg-white/[0.06] disabled:opacity-60">
-              <Play size={14} className="text-[#a88cff]" /> Instant Replay
+          <nav aria-label="Audit actions" className="flex items-center gap-2">
+            <button
+              onClick={() => void loadReplay()}
+              disabled={loading}
+              className="flex items-center gap-2 rounded-md border border-white/[0.1] bg-white/[0.025] px-3 py-2 text-xs font-medium text-slate-300 transition hover:bg-white/[0.07] disabled:opacity-50"
+            >
+              <Play size={14} className="text-[#b6a1ff]" /> Instant Replay
             </button>
-            <button onClick={() => void runAudit()} disabled={loading} className="flex items-center gap-2 rounded-lg bg-[#7f5af0] px-4 py-2.5 text-xs font-semibold text-white shadow-[0_6px_24px_rgba(127,90,240,.22)] transition hover:bg-[#906fff] disabled:opacity-60">
+            <button
+              onClick={() => void runAudit()}
+              disabled={loading}
+              className="flex items-center gap-2 rounded-md bg-[#7f5af0] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-[#906fff] disabled:opacity-60"
+            >
               {loading ? <LoaderCircle size={14} className="animate-spin" /> : <Activity size={14} />}
-              Run live audit <ArrowRight size={14} />
+              Run Audit
             </button>
+            <button
+              onClick={exportReport}
+              disabled={!report}
+              className="flex items-center gap-2 rounded-md border border-white/[0.1] px-3 py-2 text-xs font-medium text-slate-300 transition hover:border-white/20 hover:text-white disabled:opacity-40"
+            >
+              <ArrowDownToLine size={14} /> <span className="hidden sm:inline">Export JSON</span>
+            </button>
+          </nav>
+        </header>
+
+        <section className="pt-5">
+          <div className="mb-4 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            <h1 className="text-xl font-semibold tracking-tight text-white">Evidence room</h1>
+            <p className="text-[13px] text-slate-500">Trace every promise back to the code that ships.</p>
+            <span className="ml-auto flex items-center gap-1.5 text-[11px] text-slate-500">
+              <span className={`size-1.5 rounded-full ${source === "live" ? "bg-emerald-400" : "bg-[#a88cff]"}`} />
+              {source === "live" ? "LIVE AUDIT" : "FIXTURE REPLAY"}
+            </span>
           </div>
-        </div>
 
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.07] bg-[#111116]/80 px-4 py-3">
-          <div className="flex min-w-0 items-center gap-3">
-            <div className="grid size-8 shrink-0 place-items-center rounded-lg border border-white/[0.07] bg-white/[0.025] text-slate-400">
-              <FileCode2 size={15} />
+          <details className="group mb-3 rounded-lg border border-white/[0.08] bg-[#10131a]/80">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-xs font-medium text-slate-300">
+              <span className="flex min-w-0 items-center gap-2">
+                <FileCode2 size={14} className="shrink-0 text-[#a88cff]" />
+                Audit input
+                <span className="hidden truncate font-normal text-slate-500 sm:inline">Edit specification and implementation before running</span>
+              </span>
+              <ChevronDown size={14} className="shrink-0 text-slate-500 transition group-open:rotate-180" />
+            </summary>
+            <div className="grid gap-3 border-t border-white/[0.08] p-4 md:grid-cols-2">
+              <label className="space-y-2 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                Specification
+                <textarea
+                  value={specification}
+                  onChange={(event) => setSpecification(event.target.value)}
+                  maxLength={50000}
+                  rows={7}
+                  className="w-full resize-y rounded-md border border-white/[0.09] bg-[#0b0d12] p-3 font-mono text-xs font-normal normal-case leading-relaxed tracking-normal text-slate-300 outline-none focus:border-[#7f5af0]/60"
+                  placeholder="Paste the requirements to verify."
+                />
+              </label>
+              <label className="space-y-2 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                Implementation evidence
+                <textarea
+                  value={implementation}
+                  onChange={(event) => setImplementation(event.target.value)}
+                  maxLength={200000}
+                  rows={7}
+                  className="w-full resize-y rounded-md border border-white/[0.09] bg-[#0b0d12] p-3 font-mono text-xs font-normal normal-case leading-relaxed tracking-normal text-slate-300 outline-none focus:border-[#7f5af0]/60"
+                  placeholder="Paste the code or evidence to inspect."
+                />
+              </label>
+              <p className="text-xs leading-relaxed text-slate-500 md:col-span-2">
+                Live audit sends these fields to the API configured for this installation. Do not include secrets or code you are not permitted to share.
+              </p>
             </div>
-            <div className="min-w-0">
-              <div className="truncate text-xs font-medium text-slate-200">{report?.case_title ?? "Loading audit case…"}</div>
-              <div className="mt-0.5 flex items-center gap-2 text-[11px] text-slate-500"><span>release/checkout-v2</span><span>·</span><span>4 claims</span><span>·</span><span className="text-emerald-400">Synced</span></div>
-            </div>
-          </div>
-          <div className="flex items-center gap-2 text-[11px] text-slate-500"><Clock3 size={13} /> {source === "Live audit" ? "Just audited" : "Replay fixture"} <ChevronDown size={13} /></div>
-        </div>
+          </details>
 
-        <details className="group mb-4 rounded-xl border border-white/[0.07] bg-[#111116]/70">
-          <summary className="flex cursor-pointer list-none items-center justify-between px-4 py-3 text-xs font-medium text-slate-300">
-            <span className="flex items-center gap-2"><FileCode2 size={14} className="text-[#a88cff]" /> Audit input <span className="text-[10px] font-normal text-slate-500">Edit spec and implementation before running live analysis</span></span>
-            <ChevronDown size={14} className="text-slate-500 transition group-open:rotate-180" />
-          </summary>
-          <div className="grid gap-3 border-t border-white/[0.06] p-4 md:grid-cols-2">
-            <label className="space-y-2 text-[10px] font-semibold uppercase tracking-[0.1em] text-slate-500">
-              Specification
-              <textarea value={specification} onChange={(event) => setSpecification(event.target.value)} maxLength={50000} rows={7} className="w-full resize-y rounded-lg border border-white/[0.08] bg-[#09090d] p-3 font-mono text-[11px] font-normal normal-case leading-relaxed tracking-normal text-slate-300 outline-none focus:border-[#7f5af0]/60" placeholder="Paste the requirements to verify." />
-            </label>
-            <label className="space-y-2 text-[10px] font-semibold uppercase tracking-[0.1em] text-slate-500">
-              Implementation evidence
-              <textarea value={implementation} onChange={(event) => setImplementation(event.target.value)} maxLength={200000} rows={7} className="w-full resize-y rounded-lg border border-white/[0.08] bg-[#09090d] p-3 font-mono text-[11px] font-normal normal-case leading-relaxed tracking-normal text-slate-300 outline-none focus:border-[#7f5af0]/60" placeholder="Paste the code or evidence to inspect." />
-            </label>
-            <p className="text-[10px] leading-relaxed text-slate-600 md:col-span-2">Live audit sends these fields to the API configured for this installation. Do not include secrets or code you are not permitted to share.</p>
-          </div>
-        </details>
+          {noticeTone !== "info" && notice && (
+            <div
+              role={noticeTone === "error" ? "alert" : "status"}
+              className={`mb-3 rounded-md border px-3.5 py-2.5 text-xs ${
+                noticeTone === "error"
+                  ? "border-rose-400/20 bg-rose-400/[0.06] text-rose-200"
+                  : "border-amber-300/20 bg-amber-300/[0.05] text-amber-100"
+              }`}
+            >
+              {notice}
+            </div>
+          )}
 
-        <div className="grid min-h-[550px] overflow-hidden rounded-xl border border-white/[0.08] bg-[#0e0e13]/90 lg:grid-cols-[270px_minmax(0,1fr)_246px]">
-          <aside className="border-b border-white/[0.07] bg-[#111116]/75 lg:border-b-0 lg:border-r">
-            <div className="flex items-center justify-between border-b border-white/[0.06] px-4 py-4">
-              <div className="text-[11px] font-semibold uppercase tracking-[0.13em] text-slate-400">Claims <span className="ml-1 text-slate-600">{report?.claims.length ?? "—"}</span></div>
-              <GitCompareArrows size={15} className="text-slate-600" />
-            </div>
-            <div className="space-y-1 p-2.5">
-              {report?.claims.map((claim, index) => {
-                const Icon = verdictIcons[claim.verdict];
-                const active = selectedClaim?.claim_id === claim.claim_id;
-                return (
-                  <button key={claim.claim_id} onClick={() => setSelectedId(claim.claim_id)} className={`w-full rounded-lg border p-3 text-left transition ${active ? "border-[#7f5af0]/30 bg-[#7f5af0]/[0.09]" : "border-transparent hover:bg-white/[0.035]"}`}>
-                    <div className="mb-2 flex items-center justify-between">
-                      <span className="font-mono text-[10px] text-slate-500">0{index + 1} <span className="text-slate-700">/</span> {claim.claim_id}</span>
-                      <Icon size={14} className={claim.verdict === "VERIFIED" ? "text-emerald-400" : claim.verdict === "DRIFTED" ? "text-rose-400" : claim.verdict === "UNSUPPORTED" ? "text-amber-400" : "text-slate-400"} />
-                    </div>
-                    <div className="mb-2 line-clamp-2 text-xs leading-[1.55] text-slate-300">{claim.statement}</div>
-                    <span className={`inline-flex rounded-full border px-2 py-0.5 text-[9px] font-medium ${verdictStyles[claim.verdict].className}`}>{verdictStyles[claim.verdict].label}</span>
-                  </button>
-                );
-              })}
-            </div>
-            <div className="mx-3 mt-2 rounded-lg border border-white/[0.06] bg-black/10 p-3">
-              <div className="mb-1.5 flex items-center gap-1.5 text-[10px] font-medium text-slate-400"><Check size={12} className="text-emerald-400" /> Audit complete</div>
-              <p className="text-[10px] leading-relaxed text-slate-600">All claims are anchored to line-level evidence. Select one to inspect the diff.</p>
-            </div>
-          </aside>
-
-          <section className="min-w-0 border-b border-white/[0.07] lg:border-b-0 lg:border-r">
-            <div className="flex items-center justify-between border-b border-white/[0.06] px-5 py-4">
-              <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.12em] text-slate-400"><GitCompareArrows size={14} className="text-[#a88cff]" /> Spec vs. implementation</div>
-              <span className="rounded border border-white/[0.07] px-2 py-1 font-mono text-[9px] text-slate-500">{selectedClaim?.claim_id ?? "—"}</span>
-            </div>
-            {selectedClaim ? (
-              <div className="space-y-5 p-5 md:p-6">
-                <div>
-                  <div className="mb-2 text-[10px] font-semibold uppercase tracking-[0.13em] text-slate-500">Original specification</div>
-                  <div className="rounded-lg border border-white/[0.07] bg-[#141419] p-4 text-[13px] leading-relaxed text-slate-200">{selectedClaim.statement}</div>
+          <div className="grid min-h-[620px] overflow-hidden rounded-lg border border-white/[0.08] bg-[#0e1117] lg:grid-cols-[280px_minmax(0,1fr)_270px]">
+            <aside className="border-b border-white/[0.08] bg-[#10131a]/90 lg:border-b-0 lg:border-r">
+              <div className="flex items-center justify-between border-b border-white/[0.08] px-5 py-4">
+                <div className="text-xs font-semibold uppercase tracking-[0.12em] text-slate-300">
+                  Claims <span className="ml-1 font-mono text-slate-500">{report?.claims.length ?? "—"}</span>
                 </div>
-                <div>
-                  <div className="mb-2 flex items-center justify-between">
-                    <div className="text-[10px] font-semibold uppercase tracking-[0.13em] text-slate-500">Code evidence</div>
-                    <span className="font-mono text-[10px] text-slate-600">checkout/route.ts</span>
-                  </div>
-                  <div className="overflow-hidden rounded-lg border border-white/[0.07] bg-[#09090d]">
-                    <div className="flex items-center gap-1.5 border-b border-white/[0.06] px-3 py-2">
-                      <span className="size-2 rounded-full bg-[#ff5f57]/70" /><span className="size-2 rounded-full bg-[#febc2e]/70" /><span className="size-2 rounded-full bg-[#28c840]/70" />
-                      <span className="ml-2 font-mono text-[9px] text-slate-600">checkout / handler.ts</span>
+                <GitCompareArrows size={15} className="text-slate-500" />
+              </div>
+              <div className="space-y-2 p-3">
+                {report?.claims.map((claim, index) => {
+                  const { icon: Icon, color } = verdictStyles[claim.verdict];
+                  const active = selectedClaim?.claim_id === claim.claim_id;
+                  return (
+                    <button
+                      key={claim.claim_id}
+                      onClick={() => {
+                        setSelectedId(claim.claim_id);
+                        setCopied(false);
+                      }}
+                      aria-pressed={active}
+                      className={`w-full rounded-md border border-l-2 p-3.5 text-left transition ${
+                        active
+                          ? "border-y-[#7f5af0]/25 border-r-[#7f5af0]/25 border-l-[#7f5af0] bg-[#7f5af0]/[0.08]"
+                          : "border-y-transparent border-r-transparent border-l-transparent hover:border-l-white/30 hover:bg-white/[0.035]"
+                      }`}
+                    >
+                      <div className="mb-2 flex items-center justify-between gap-2">
+                        <span className="font-mono text-[11px] text-slate-500">
+                          {String(index + 1).padStart(2, "0")} / {claim.claim_id}
+                        </span>
+                        <Icon size={14} className={`shrink-0 ${color}`} />
+                      </div>
+                      <div className="mb-3 text-[13px] leading-[1.55] text-slate-200">{claim.statement}</div>
+                      <span className={`inline-flex rounded border px-2 py-1 text-[10px] font-semibold tracking-wide ${color} border-current/25 bg-white/[0.025]`}>
+                        {claim.verdict}
+                      </span>
+                    </button>
+                  );
+                })}
+                {!report?.claims.length && (
+                  <div className="px-3 py-6 text-xs text-slate-500">{loading ? "Loading claims…" : "No claims available."}</div>
+                )}
+              </div>
+              <div className="mx-3 mt-1 rounded-md border border-white/[0.07] bg-white/[0.02] p-3.5">
+                <div className="mb-1.5 flex items-center gap-2 text-xs font-medium text-slate-300">
+                  <Check size={13} className="text-emerald-400" /> Evidence trace
+                </div>
+                <p className="text-xs leading-relaxed text-slate-500">Select a claim to inspect its evidence and patch.</p>
+              </div>
+            </aside>
+
+            <section className="min-w-0 border-b border-white/[0.08] lg:border-b-0 lg:border-r">
+              <div className="flex items-center justify-between gap-3 border-b border-white/[0.08] px-5 py-4">
+                <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.11em] text-slate-300">
+                  <GitCompareArrows size={14} className="text-[#a88cff]" /> Spec vs. implementation
+                </div>
+                <span className="shrink-0 rounded border border-white/[0.1] px-2 py-1 font-mono text-[11px] text-slate-400">
+                  {selectedClaim?.claim_id ?? "—"}
+                </span>
+              </div>
+              {selectedClaim ? (
+                <div className="space-y-5 p-5">
+                  <div>
+                    <div className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-slate-500">Specification</div>
+                    <div className="rounded-md border border-white/[0.08] bg-[#12161e] p-4 text-[13px] leading-relaxed text-slate-200">
+                      {selectedClaim.statement}
                     </div>
-                    <div className="grid grid-cols-[36px_1fr] font-mono text-[11px] leading-[1.9]">
-                      <div className="select-none border-r border-white/[0.04] py-3 text-right text-slate-700"><div className="pr-2">24</div><div className="pr-2">25</div><div className="pr-2">26</div></div>
-                      <pre className="overflow-x-auto whitespace-pre-wrap break-words px-3 py-3 text-slate-300"><code>{selectedClaim.evidence_quote}</code></pre>
+                  </div>
+
+                  <DiffPreview patch={selectedClaim.patch_diff} />
+
+                  <div className="rounded-md border border-[#7f5af0]/20 bg-[#7f5af0]/[0.055] p-4">
+                    <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-slate-200">
+                      <Sparkles size={14} className="text-[#b6a1ff]" />
+                      Evidence &amp; Abstention Reason
+                    </div>
+                    <p className="text-[13px] leading-relaxed text-slate-300">{selectedClaim.evidence_quote}</p>
+                    <div className="mt-3 flex items-center justify-between gap-3 border-t border-white/[0.07] pt-3 text-xs text-slate-500">
+                      <span>
+                        {selectedClaim.verdict === "ABSTAINED" ? "Reason for abstention" : "Evidence quote"}
+                      </span>
+                      <span className="tabular-nums text-slate-300">{Math.round(selectedClaim.confidence * 100)}% confidence</span>
                     </div>
                   </div>
                 </div>
-                <div>
-                  <div className="mb-2 flex items-center justify-between">
-                    <div className="text-[10px] font-semibold uppercase tracking-[0.13em] text-slate-500">Suggested patch</div>
-                    <button onClick={() => void copyPatch()} className="flex items-center gap-1.5 text-[10px] font-medium text-[#b7a3ff] transition hover:text-white"><Copy size={12} /> Copy Patch</button>
-                  </div>
-                  <pre className="overflow-x-auto whitespace-pre-wrap break-words rounded-lg border border-white/[0.07] bg-[#09090d] p-4 font-mono text-[11px] leading-[1.8] text-slate-300"><code>{selectedClaim.patch_diff}</code></pre>
+              ) : (
+                <div className="grid min-h-[440px] place-items-center text-xs text-slate-500">
+                  {loading ? "Loading evidence…" : "No claims available."}
                 </div>
-                <div className="flex items-start gap-2.5 rounded-lg border border-white/[0.06] bg-white/[0.02] p-3.5">
-                  <Sparkles size={14} className="mt-0.5 shrink-0 text-[#a88cff]" />
-                  <div><div className="mb-1 text-[10px] font-semibold uppercase tracking-[0.1em] text-slate-400">Evidence note</div><p className="text-[11px] leading-relaxed text-slate-500">Verdict is grounded in the code excerpt shown above. Confidence: <span className="text-slate-300">{Math.round(selectedClaim.confidence * 100)}%</span>.</p></div>
+              )}
+            </section>
+
+            <aside className="p-5">
+              <div className="mb-4 text-xs font-semibold uppercase tracking-[0.12em] text-slate-300">Audit telemetry</div>
+              <div className="rounded-md border border-white/[0.08] bg-[#12161e] p-4">
+                <div className="mb-1 flex items-center justify-between text-xs text-slate-400">
+                  Drift score <Activity size={14} className="text-[#a88cff]" />
+                </div>
+                <div className="flex items-baseline gap-1">
+                  <span className="font-sans text-[48px] font-semibold leading-tight tracking-tight tabular-nums text-white">{driftScore}</span>
+                  <span className="font-mono text-xs text-slate-500">/ 100</span>
+                </div>
+                <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-white/[0.08]">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-[#7f5af0] to-[#f276a8] transition-all"
+                    style={{ width: `${driftScore}%` }}
+                  />
+                </div>
+                <div className="mt-2 flex justify-between text-[11px] text-slate-500">
+                  <span>Aligned</span><span>High drift</span>
+                </div>
+                <div className="mt-4 flex items-center gap-2 rounded border border-white/[0.07] bg-white/[0.025] px-2.5 py-2 text-xs text-slate-300">
+                  <span className={`size-1.5 rounded-full ${source === "live" ? "bg-emerald-400" : "bg-[#a88cff]"}`} />
+                  {source === "live" ? "Live response" : "Fixture response"}
+                  <span className="ml-auto font-mono text-[10px] text-slate-500">{source === "live" ? "LIVE" : "FIXTURE"}</span>
                 </div>
               </div>
-            ) : (
-              <div className="grid min-h-[420px] place-items-center text-xs text-slate-500">{loading ? "Loading evidence…" : "No claims available."}</div>
-            )}
-          </section>
 
-          <aside className="p-5">
-            <div className="mb-5 text-[11px] font-semibold uppercase tracking-[0.13em] text-slate-400">Drift overview</div>
-            <div className="rounded-xl border border-white/[0.07] bg-[#131318] p-4">
-              <div className="mb-1 flex items-start justify-between"><span className="text-xs text-slate-400">Drift score</span><Activity size={14} className="text-[#a88cff]" /></div>
-              <div className="flex items-baseline gap-1"><span className="text-[42px] font-semibold tracking-tight text-white">{driftScore}</span><span className="text-xs text-slate-600">/ 100</span></div>
-              <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-white/[0.07]">
-                <div className="h-full rounded-full bg-gradient-to-r from-[#7f5af0] to-[#f276a8] transition-all" style={{ width: `${driftScore}%` }} />
+              <div className="mt-5">
+                <div className="mb-2.5 text-[11px] font-semibold uppercase tracking-[0.1em] text-slate-500">Verdict counts</div>
+                {(["VERIFIED", "DRIFTED", "UNSUPPORTED", "ABSTAINED"] as const).map((verdict) => {
+                  const count = report?.claims.filter((claim) => claim.verdict === verdict).length ?? 0;
+                  return (
+                    <div key={verdict} className="mb-1.5 flex items-center justify-between border-b border-white/[0.06] px-1 py-2">
+                      <span className={`text-xs ${verdictStyles[verdict].color}`}>{verdict}</span>
+                      <span className="font-mono text-xs tabular-nums text-slate-300">{count}</span>
+                    </div>
+                  );
+                })}
               </div>
-              <div className="mt-2 flex justify-between text-[9px] text-slate-600"><span>Aligned</span><span>High drift</span></div>
-              <div className="mt-4 rounded-lg bg-[#7f5af0]/[0.08] px-3 py-2.5 text-[10px] leading-relaxed text-[#bbaaff]">Moderate drift detected. Review flagged claims before release.</div>
-            </div>
-            <div className="mt-5">
-              <div className="mb-3 text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-500">Verdict breakdown</div>
-              {(["VERIFIED", "DRIFTED", "UNSUPPORTED", "ABSTAINED"] as const).map((verdict) => {
-                const count = report?.claims.filter((claim) => claim.verdict === verdict).length ?? 0;
-                return <div key={verdict} className="mb-2 flex items-center justify-between rounded-lg border border-white/[0.05] px-3 py-2"><span className={`text-[10px] ${verdictStyles[verdict].className.split(" ").pop()}`}>{verdictStyles[verdict].label}</span><span className="font-mono text-[11px] text-slate-400">{count}</span></div>;
-              })}
-            </div>
-            <div className="mt-5 border-t border-white/[0.06] pt-4">
-              <div className="mb-2 text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-500">Audit integrity</div>
-              <div className="flex items-center gap-2 text-[11px] text-slate-400"><Check size={13} className="text-emerald-400" /> Evidence attached to every claim</div>
-              <div className="mt-2 flex items-center gap-2 text-[11px] text-slate-400"><Check size={13} className="text-emerald-400" /> Deterministic replay available</div>
-            </div>
-          </aside>
-        </div>
 
-        <footer className="mt-3 flex min-h-6 items-center justify-between text-[10px] text-slate-600">
-          <span className="flex items-center gap-1.5"><span className={`size-1.5 rounded-full ${loading ? "animate-pulse bg-amber-400" : "bg-emerald-500"}`} /> {message || (loading ? "Working…" : "Ready for review")}</span>
-          <span>Built for evidence, not guesses. <X size={11} className="ml-1 inline text-slate-700" /></span>
-        </footer>
-      </section>
+              <div className="mt-5 border-t border-white/[0.08] pt-4">
+                <div className="mb-2 text-[11px] font-semibold uppercase tracking-[0.1em] text-slate-500">Selected patch</div>
+                <button
+                  onClick={() => void copyPatch()}
+                  disabled={!selectedClaim}
+                  className="flex w-full items-center justify-center gap-2 rounded-md border border-white/[0.1] px-3 py-2.5 text-xs font-medium text-slate-300 transition hover:border-[#7f5af0]/50 hover:text-white disabled:opacity-40"
+                >
+                  {copied ? <Check size={14} className="text-emerald-400" /> : <Copy size={14} />}
+                  {copied ? "Copied" : "Copy Patch"}
+                </button>
+                <div className="mt-3 space-y-2 text-xs text-slate-500">
+                  <div className="flex items-center gap-2"><Check size={13} className="text-emerald-400" /> Evidence linked per claim</div>
+                  <div className="flex items-center gap-2"><Check size={13} className="text-emerald-400" /> Deterministic replay available</div>
+                </div>
+              </div>
+            </aside>
+          </div>
+
+          <footer className="mt-3 flex min-h-7 items-center justify-between gap-4 text-xs text-slate-500">
+            <span className="flex items-center gap-2" role="status" aria-live="polite">
+              <span className={`size-1.5 rounded-full ${loading ? "animate-pulse bg-amber-400" : "bg-emerald-500"}`} />
+              {notice || (loading ? "Working…" : "Ready for review")}
+            </span>
+            <span className="hidden sm:inline">Built for evidence, not guesses.</span>
+          </footer>
+        </section>
+      </div>
     </main>
   );
 }
