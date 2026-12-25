@@ -16,7 +16,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 
 type Verdict = "VERIFIED" | "DRIFTED" | "UNSUPPORTED" | "ABSTAINED";
 
@@ -244,10 +244,6 @@ export default function EvidenceRoom() {
     }
   }, [implementation, loadReplay, report?.case_title, specification]);
 
-  useEffect(() => {
-    void loadReplay();
-  }, [loadReplay]);
-
   const copyPatch = async () => {
     if (!selectedClaim) return;
     try {
@@ -345,12 +341,16 @@ export default function EvidenceRoom() {
             <h1 className="text-xl font-semibold tracking-tight text-white">Evidence room</h1>
             <p className="text-[13px] text-slate-500">Trace every promise back to the code that ships.</p>
             <span className="ml-auto flex items-center gap-1.5 text-[11px] text-slate-500">
-              <span className={`size-1.5 rounded-full ${source === "live" ? "bg-emerald-400" : "bg-[#a88cff]"}`} />
-              {source === "live" ? "LIVE AUDIT" : "FIXTURE REPLAY"}
+              <span
+                className={`size-1.5 rounded-full ${
+                  !report ? "bg-slate-500" : source === "live" ? "bg-emerald-400" : "bg-[#a88cff]"
+                }`}
+              />
+              {!report ? "READY" : source === "live" ? "LIVE AUDIT" : "FIXTURE REPLAY"}
             </span>
           </div>
 
-          <details className="group mb-3 rounded-lg border border-white/[0.08] bg-[#10131a]/80">
+          <details open className="group mb-3 rounded-lg border border-white/[0.08] bg-[#10131a]/80">
             <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-xs font-medium text-slate-300">
               <span className="flex min-w-0 items-center gap-2">
                 <FileCode2 size={14} className="shrink-0 text-[#a88cff]" />
@@ -441,7 +441,11 @@ export default function EvidenceRoom() {
                   );
                 })}
                 {!report?.claims.length && (
-                  <div className="px-3 py-6 text-xs text-slate-500">{loading ? "Loading claims…" : "No claims available."}</div>
+                  <div className="px-3 py-6 text-xs leading-relaxed text-slate-500">
+                    {loading
+                      ? "Loading claims…"
+                      : "Paste a specification and implementation above, then click Run Audit — or load the sample with Instant Replay."}
+                  </div>
                 )}
               </div>
               <div className="mx-3 mt-1 rounded-md border border-white/[0.07] bg-white/[0.02] p-3.5">
@@ -489,8 +493,19 @@ export default function EvidenceRoom() {
                   </div>
                 </div>
               ) : (
-                <div className="grid min-h-[440px] place-items-center text-xs text-slate-500">
-                  {loading ? "Loading evidence…" : "No claims available."}
+                <div className="grid min-h-[440px] place-items-center px-6 text-center text-xs leading-relaxed text-slate-500">
+                  {loading ? (
+                    "Loading evidence…"
+                  ) : (
+                    <div className="max-w-sm space-y-2">
+                      <p className="text-sm font-medium text-slate-300">No audit loaded yet</p>
+                      <p>
+                        Paste a specification and implementation evidence above and click{" "}
+                        <span className="text-slate-200">Run Audit</span>, or click{" "}
+                        <span className="text-slate-200">Instant Replay</span> to inspect the sample case.
+                      </p>
+                    </div>
+                  )}
                 </div>
               )}
             </section>
@@ -515,9 +530,15 @@ export default function EvidenceRoom() {
                   <span>Aligned</span><span>High drift</span>
                 </div>
                 <div className="mt-4 flex items-center gap-2 rounded border border-white/[0.07] bg-white/[0.025] px-2.5 py-2 text-xs text-slate-300">
-                  <span className={`size-1.5 rounded-full ${source === "live" ? "bg-emerald-400" : "bg-[#a88cff]"}`} />
-                  {source === "live" ? "Live response" : "Fixture response"}
-                  <span className="ml-auto font-mono text-[10px] text-slate-500">{source === "live" ? "LIVE" : "FIXTURE"}</span>
+                  <span
+                    className={`size-1.5 rounded-full ${
+                      !report ? "bg-slate-500" : source === "live" ? "bg-emerald-400" : "bg-[#a88cff]"
+                    }`}
+                  />
+                  {!report ? "Awaiting audit" : source === "live" ? "Live response" : "Fixture response"}
+                  <span className="ml-auto font-mono text-[10px] text-slate-500">
+                    {!report ? "IDLE" : source === "live" ? "LIVE" : "FIXTURE"}
+                  </span>
                 </div>
               </div>
 
