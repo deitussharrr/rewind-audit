@@ -39,6 +39,64 @@ const USE_API_PROXY = process.env.NEXT_PUBLIC_USE_API_PROXY === "true";
 const API_BASE_URL = (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000").replace(/\/+$/, "");
 const AUDIT_ENDPOINT = USE_API_PROXY ? "/api/audit" : `${API_BASE_URL}/audit`;
 
+const SAMPLE_CASES = [
+  {
+    id: "auth-pr",
+    label: "Auth & Rate Limit PR",
+    case_title: "Auth v3 — login & reset audit",
+    specification: [
+      "1. Password reset tokens expire after 15 minutes.",
+      "2. Admin routes reject non-admin users with HTTP 403.",
+      "3. Failed login attempts are rate-limited to 5 per minute per IP.",
+      "4. Audit logs record the actor ID and request ID for privileged actions.",
+    ].join("\n"),
+    implementation: [
+      "export async function createResetToken(userId: string) {",
+      "  const expiresAt = Date.now() + 24 * 60 * 60 * 1000; // 24 hours",
+      "  return db.resetTokens.create({ userId, expiresAt });",
+      "}",
+      "",
+      "export function requireAdmin(req: Request, res: Response, next: NextFunction) {",
+      "  if (req.user?.role !== 'admin') return res.status(403).json({ error: 'Forbidden' });",
+      "  return next();",
+      "}",
+      "",
+      "export async function login(req: Request, res: Response) {",
+      "  return authService.verifyPassword(req.body.email, req.body.password);",
+      "}",
+      "",
+      "// Privileged actions emit events to an external logging service.",
+    ].join("\n"),
+  },
+  {
+    id: "checkout-v2",
+    label: "Checkout v2 Release",
+    case_title: "Checkout v2 — release candidate audit",
+    specification: [
+      "1. The checkout endpoint requires an authenticated user.",
+      "2. The cart total is recalculated from current product prices.",
+      "3. Failed payment attempts are retried up to three times.",
+      "4. Guest checkout preserves the shopper's email for order updates.",
+    ].join("\n"),
+    implementation: [
+      "router.post('/checkout', authorizeUser, loadCart, async (req, res) => {",
+      "  const total = cart.items.reduce((sum, item) => sum + item.snapshotPrice * item.quantity, 0);",
+      "  const payment = await gateway.charge(total);",
+      "  const customer = await identityProvider.resolve(req.session);",
+      "  return res.json({ total, payment, customer });",
+      "});",
+    ].join("\n"),
+  },
+] as const;
+
+const PLANNED_INTEGRATIONS = [
+  { name: "GitHub Pull Requests", detail: "Post claim verdicts & inline patch diffs on every PR." },
+  { name: "GitLab MR Checks", detail: "Block merges when drift score exceeds your threshold." },
+  { name: "CI/CD Pipelines", detail: "Run headless POST /audit checks in GitHub Actions or Jenkins." },
+  { name: "Linear & Jira Specs", detail: "Pull acceptance criteria directly from linked tickets." },
+  { name: "Slack Alerts", detail: "Notify release owners on DRIFTED or ABSTAINED verdicts." },
+] as const;
+
 const verdictStyles: Record<Verdict, { color: string; icon: typeof ShieldCheck }> = {
   VERIFIED: { color: "text-emerald-300", icon: ShieldCheck },
   DRIFTED: { color: "text-rose-300", icon: CircleX },
@@ -138,6 +196,7 @@ export default function EvidenceRoom() {
   const [noticeTone, setNoticeTone] = useState<"info" | "warning" | "error">("info");
   const [source, setSource] = useState<"fixture" | "live">("fixture");
   const [copied, setCopied] = useState(false);
+  const [caseTitle, setCaseTitle] = useState("");
   const [specification, setSpecification] = useState("");
   const [implementation, setImplementation] = useState("");
 
@@ -161,6 +220,7 @@ export default function EvidenceRoom() {
       setReport(data);
       setReplayReport(data);
       setSelectedId(data.claims[0]?.claim_id ?? "");
+      setCaseTitle(data.case_title);
       setSpecification(data.claims.map((claim) => `${claim.claim_id}: ${claim.statement}`).join("\n"));
       setImplementation(data.claims.map((claim) => `${claim.claim_id}: ${claim.evidence_quote}\n${claim.patch_diff}`).join("\n\n"));
       setSource("fixture");
@@ -190,7 +250,7 @@ export default function EvidenceRoom() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          case_title: report?.case_title ?? "RewindAudit review",
+          case_title: caseTitle.trim() || report?.case_title || "RewindAudit review",
           specification: specText,
           implementation: implText,
         }),
@@ -242,7 +302,24 @@ export default function EvidenceRoom() {
     } finally {
       setLoading(false);
     }
-  }, [implementation, loadReplay, report?.case_title, specification]);
+  }, [caseTitle, implementation, loadReplay, report?.case_title, specification]);
+
+  const loadSampleInput = (sample: (typeof SAMPLE_CASES)[number]) => {
+    setCaseTitle(sample.case_title);
+    setSpecification(sample.specification);
+    setImplementation(sample.implementation);
+    showNotice(`Loaded "${sample.label}" — click Run Audit to verify.`);
+  };
+
+  const clearInputs = () => {
+    setCaseTitle("");
+    setSpecification("");
+    setImplementation("");
+    setReport(null);
+    setSelectedId("");
+    setCopied(false);
+    setNotice("");
+  };
 
   const copyPatch = async () => {
     if (!selectedClaim) return;
@@ -382,9 +459,44 @@ export default function EvidenceRoom() {
                   placeholder="Paste the code or evidence to inspect."
                 />
               </label>
-              <p className="text-xs leading-relaxed text-slate-500 md:col-span-2">
-                Live audit sends these fields to the API configured for this installation. Do not include secrets or code you are not permitted to share.
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-2 md:col-span-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Samples</span>
+                  {SAMPLE_CASES.map((sample) => (
+                    <button
+                      key={sample.id}
+                      type="button"
+                      onClick={() => loadSampleInput(sample)}
+                      className="rounded-md border border-white/[0.1] bg-white/[0.03] px-2.5 py-1.5 text-[11px] font-medium text-slate-300 transition hover:border-[#7f5af0]/50 hover:text-white"
+                    >
+                      Load {sample.label}
+                    </button>
+                  ))}
+                  {(specification || implementation || caseTitle) && (
+                    <button
+                      type="button"
+                      onClick={clearInputs}
+                      className="rounded-md border border-transparent px-2 py-1.5 text-[11px] text-slate-500 transition hover:text-slate-300"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Live audit scrubs common secrets before calling the configured API.
+                </p>
+              </div>
+              <label className="space-y-2 text-[11px] font-semibold uppercase tracking-wide text-slate-500 md:col-span-2">
+                Case title
+                <input
+                  type="text"
+                  value={caseTitle}
+                  onChange={(event) => setCaseTitle(event.target.value)}
+                  maxLength={160}
+                  className="w-full rounded-md border border-white/[0.09] bg-[#0b0d12] px-3 py-2 font-mono text-xs font-normal normal-case tracking-normal text-slate-300 outline-none focus:border-[#7f5af0]/60"
+                  placeholder="e.g. Auth v3 — login & reset audit"
+                />
+              </label>
             </div>
           </details>
 
@@ -572,6 +684,31 @@ export default function EvidenceRoom() {
               </div>
             </aside>
           </div>
+
+          <section aria-labelledby="integrations-heading" className="mt-5 rounded-lg border border-white/[0.08] bg-[#10131a]/70 p-4 sm:p-5">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <h2 id="integrations-heading" className="text-xs font-semibold uppercase tracking-[0.12em] text-slate-300">
+                  Integrations
+                </h2>
+                <span className="rounded border border-[#7f5af0]/30 bg-[#7f5af0]/[0.12] px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide text-[#c5b3ff]">
+                  Coming soon
+                </span>
+              </div>
+              <span className="text-xs text-slate-500">Automated spec-drift checks where your team already works.</span>
+            </div>
+            <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+              {PLANNED_INTEGRATIONS.map((integration) => (
+                <div
+                  key={integration.name}
+                  className="rounded-md border border-white/[0.07] bg-[#0b0d12]/80 p-3"
+                >
+                  <div className="text-xs font-medium text-slate-200">{integration.name}</div>
+                  <p className="mt-1 text-[11px] leading-relaxed text-slate-500">{integration.detail}</p>
+                </div>
+              ))}
+            </div>
+          </section>
 
           <footer className="mt-3 flex min-h-7 items-center justify-between gap-4 text-xs text-slate-500">
             <span className="flex items-center gap-2" role="status" aria-live="polite">
