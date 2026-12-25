@@ -35,7 +35,9 @@ type AuditReport = {
   claims: ClaimAudit[];
 };
 
+const USE_API_PROXY = process.env.NEXT_PUBLIC_USE_API_PROXY === "true";
 const API_BASE_URL = (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000").replace(/\/+$/, "");
+const AUDIT_ENDPOINT = USE_API_PROXY ? "/api/audit" : `${API_BASE_URL}/audit`;
 
 const verdictStyles: Record<Verdict, { color: string; icon: typeof ShieldCheck }> = {
   VERIFIED: { color: "text-emerald-300", icon: ShieldCheck },
@@ -184,7 +186,7 @@ export default function EvidenceRoom() {
     setNotice("");
     let response: Response;
     try {
-      response = await fetch(`${API_BASE_URL}/audit`, {
+      response = await fetch(AUDIT_ENDPOINT, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -201,23 +203,42 @@ export default function EvidenceRoom() {
       return;
     }
 
+    if (response.status === 503 && USE_API_PROXY) {
+      const maybeProxyError = (await response.clone().json().catch(() => null)) as
+        | { error?: string }
+        | null;
+      if (maybeProxyError?.error === "backend_unreachable") {
+        const restored = await loadReplay();
+        if (restored) showNotice("Backend unreachable; deterministic replay loaded.", "warning");
+        else showNotice("Backend unreachable and the replay fixture could not be loaded.", "error");
+        setLoading(false);
+        return;
+      }
+    }
+
     try {
       const data = await parseReport(response);
       const usedFixture = response.headers.get("X-Used-Fixture")?.toLowerCase() === "true";
+      const redactedCount = Number(response.headers.get("X-Secrets-Redacted") ?? "0");
       setReport(data);
       setSelectedId(data.claims[0]?.claim_id ?? "");
       setSource(usedFixture ? "fixture" : "live");
       if (!usedFixture) setLiveReport(data);
       setCopied(false);
-      showNotice(
-        usedFixture ? "The API returned fixture data; replay mode is active." : "Live audit complete.",
-        usedFixture ? "warning" : "info",
-      );
+      if (usedFixture) {
+        showNotice("The API returned fixture data; replay mode is active.", "warning");
+      } else if (redactedCount > 0) {
+        showNotice(
+          `Live audit complete (${redactedCount} potential secret${redactedCount === 1 ? "" : "s"} redacted before analysis).`,
+          "warning",
+        );
+      } else {
+        showNotice("Live audit complete.", "info");
+      }
     } catch (error) {
-      showNotice(
-        error instanceof Error ? error.message : "Audit API returned an invalid response.",
-        "error",
-      );
+      const requestId = response.headers.get("X-Request-ID");
+      const baseMsg = error instanceof Error ? error.message : "Audit API returned an invalid response.";
+      showNotice(requestId ? `${baseMsg} (req ${requestId})` : baseMsg, "error");
     } finally {
       setLoading(false);
     }

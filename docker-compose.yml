@@ -1,0 +1,64 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    environment:
+      AUDIT_ENV: production
+      AUDIT_FIXTURE_FALLBACK_ON_ERROR: ${AUDIT_FIXTURE_FALLBACK_ON_ERROR:-false}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      AUDIT_API_KEY: ${AUDIT_API_KEY:-}
+      AUDIT_API_URL: ${AUDIT_API_URL:-https://api.openai.com/v1/chat/completions}
+      AUDIT_MODEL: ${AUDIT_MODEL:-gpt-4o-mini}
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      AUDIT_AUTH_TOKEN: ${AUDIT_AUTH_TOKEN:-}
+      AUDIT_RATE_LIMIT_RPM: ${AUDIT_RATE_LIMIT_RPM:-60}
+      AUDIT_MAX_RETRIES: ${AUDIT_MAX_RETRIES:-2}
+      AUDIT_MAX_BODY_BYTES: ${AUDIT_MAX_BODY_BYTES:-300000}
+      AUDIT_MAX_CONCURRENT: ${AUDIT_MAX_CONCURRENT:-10}
+      AUDIT_TIMEOUT_SECONDS: ${AUDIT_TIMEOUT_SECONDS:-30}
+      AUDIT_TRUST_PROXY_HEADERS: "true"
+      AUDIT_SCRUB_SECRETS: ${AUDIT_SCRUB_SECRETS:-true}
+      AUDIT_LOG_FORMAT: json
+      AUDIT_LOG_LEVEL: ${AUDIT_LOG_LEVEL:-INFO}
+      AUDIT_ALLOWED_ORIGINS: ${AUDIT_ALLOWED_ORIGINS:-http://localhost:3000}
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - rewind-net
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_USE_API_PROXY: "true"
+        NEXT_PUBLIC_API_URL: http://localhost:8000
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      BACKEND_API_URL: http://backend:8000
+      AUDIT_AUTH_TOKEN: ${AUDIT_AUTH_TOKEN:-}
+    ports:
+      - "3000:3000"
+    networks:
+      - rewind-net
+
+networks:
+  rewind-net:
+    driver: bridge

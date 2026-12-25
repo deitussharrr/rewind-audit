@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import random
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -13,6 +15,7 @@ import httpx
 from pydantic import SecretStr, ValidationError
 
 from backend.schemas import AuditReport, AuditRequest
+from backend.security import scrub_secrets
 
 logger = logging.getLogger(__name__)
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "sample_case.json"
@@ -23,7 +26,10 @@ DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 DEFAULT_NVIDIA_API_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 DEFAULT_NVIDIA_MODEL = "meta/llama-3.1-70b-instruct"
 
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
 ProviderName = Literal["gemini", "openai_compatible"]
+RuntimeEnv = Literal["development", "production"]
 
 GEMINI_RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "OBJECT",
@@ -62,22 +68,38 @@ GEMINI_RESPONSE_SCHEMA: dict[str, Any] = {
 
 @dataclass(frozen=True)
 class Settings:
+    env: RuntimeEnv
     provider: ProviderName | None
     api_key: SecretStr | None
     api_url: str
     model: str
     timeout_seconds: float
+    max_retries: int
     allowed_origins: tuple[str, ...]
+    fixture_fallback_enabled: bool
+    auth_token: SecretStr | None
+    rate_limit_rpm: int
+    max_body_bytes: int
+    max_concurrent_audits: int
+    trust_proxy_headers: bool
+    scrub_secrets_enabled: bool
+    log_format: str
+    log_level: str
 
 
 @dataclass(frozen=True)
 class AuditResult:
     report: AuditReport
     used_fixture: bool
+    secrets_redacted: int = 0
 
 
 class ProviderError(Exception):
-    """An upstream model provider failed with a non-replayable HTTP error."""
+    """An upstream model provider failed with a mapped HTTP status code."""
+
+    def __init__(self, message: str, status_code: int = 502) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class _ProviderRateLimited(Exception):
@@ -92,9 +114,38 @@ class _ProviderParseError(Exception):
     pass
 
 
+def _parse_bool(raw: str | None, default: bool) -> bool:
+    if raw is None or raw.strip() == "":
+        return default
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise RuntimeError(f"Invalid boolean setting value: {raw!r}")
+
+
+def _parse_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be an integer") from exc
+    if not minimum <= value <= maximum:
+        raise RuntimeError(f"{name} must be between {minimum} and {maximum}")
+    return value
+
+
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     load_dotenv(dotenv_path=Path(__file__).parents[1] / ".env", override=False)
+
+    env_raw = os.getenv("AUDIT_ENV", "development").strip().lower() or "development"
+    if env_raw not in {"development", "production"}:
+        raise RuntimeError("AUDIT_ENV must be 'development' or 'production'")
+    env: RuntimeEnv = "production" if env_raw == "production" else "development"
 
     gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
     audit_key = os.getenv("AUDIT_API_KEY", "").strip()
@@ -138,8 +189,9 @@ def get_settings() -> Settings:
         api_url = configured_url or DEFAULT_OPENAI_API_URL
         model = configured_model or DEFAULT_OPENAI_MODEL
 
+    timeout_raw = os.getenv("AUDIT_TIMEOUT_SECONDS")
     try:
-        timeout = float(os.getenv("AUDIT_TIMEOUT_SECONDS", "30"))
+        timeout = float(timeout_raw.strip()) if timeout_raw and timeout_raw.strip() else 30.0
     except ValueError as exc:
         raise RuntimeError("AUDIT_TIMEOUT_SECONDS must be a number") from exc
     if not 1 <= timeout <= 120:
@@ -154,13 +206,28 @@ def get_settings() -> Settings:
         ).split(",")
         if origin.strip()
     )
+    auth_token_raw = os.getenv("AUDIT_AUTH_TOKEN", "").strip() or None
+
     return Settings(
+        env=env,
         provider=provider,
         api_key=SecretStr(raw_key) if raw_key else None,
         api_url=api_url,
         model=model,
         timeout_seconds=timeout,
+        max_retries=_parse_int("AUDIT_MAX_RETRIES", 2, 0, 5),
         allowed_origins=origins,
+        fixture_fallback_enabled=_parse_bool(
+            os.getenv("AUDIT_FIXTURE_FALLBACK_ON_ERROR"), default=True
+        ),
+        auth_token=SecretStr(auth_token_raw) if auth_token_raw else None,
+        rate_limit_rpm=_parse_int("AUDIT_RATE_LIMIT_RPM", 60, 0, 10000),
+        max_body_bytes=_parse_int("AUDIT_MAX_BODY_BYTES", 300_000, 1024, 5_000_000),
+        max_concurrent_audits=_parse_int("AUDIT_MAX_CONCURRENT", 10, 1, 100),
+        trust_proxy_headers=_parse_bool(os.getenv("AUDIT_TRUST_PROXY_HEADERS"), default=False),
+        scrub_secrets_enabled=_parse_bool(os.getenv("AUDIT_SCRUB_SECRETS"), default=True),
+        log_format=os.getenv("AUDIT_LOG_FORMAT", "json").strip().lower() or "json",
+        log_level=os.getenv("AUDIT_LOG_LEVEL", "INFO").strip().upper() or "INFO",
     )
 
 
@@ -194,27 +261,64 @@ def _build_prompts(request: AuditRequest) -> tuple[str, str]:
     return system_prompt, user_content
 
 
+def _compute_backoff(attempt: int, retry_after_header: str | None = None) -> float:
+    if retry_after_header:
+        try:
+            header_delay = float(retry_after_header.strip())
+            if 0 <= header_delay <= 10:
+                return header_delay
+        except ValueError:
+            pass
+    base = min(4.0, 0.5 * (2**attempt))
+    return base + random.uniform(0, 0.25)
+
+
 async def _post_json(
     url: str,
     headers: dict[str, str],
     payload: dict[str, Any],
     timeout_seconds: float,
+    max_retries: int,
 ) -> httpx.Response:
-    try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_seconds)) as client:
-            response = await client.post(url, headers=headers, json=payload)
-    except httpx.RequestError as exc:
-        logger.warning("Audit provider network error: %s", type(exc).__name__)
-        raise _ProviderNetworkError from exc
+    total_attempts = max(1, max_retries + 1)
+    async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_seconds)) as client:
+        for attempt in range(total_attempts):
+            is_last = attempt == total_attempts - 1
+            try:
+                response = await client.post(url, headers=headers, json=payload)
+            except httpx.RequestError as exc:
+                logger.warning(
+                    "Audit provider network error",
+                    extra={"error_type": type(exc).__name__, "attempt": attempt + 1},
+                )
+                if not is_last:
+                    await asyncio.sleep(_compute_backoff(attempt))
+                    continue
+                raise _ProviderNetworkError from exc
 
-    if response.status_code == 429:
-        raise _ProviderRateLimited
-    try:
-        response.raise_for_status()
-    except httpx.HTTPStatusError as exc:
-        logger.warning("Audit provider returned HTTP %s", response.status_code)
-        raise ProviderError("Audit provider rejected the request") from exc
-    return response
+            if response.status_code in _RETRYABLE_STATUS_CODES and not is_last:
+                logger.warning(
+                    "Audit provider returned retryable status",
+                    extra={"status_code": response.status_code, "attempt": attempt + 1},
+                )
+                await asyncio.sleep(
+                    _compute_backoff(attempt, response.headers.get("retry-after"))
+                )
+                continue
+
+            if response.status_code == 429:
+                raise _ProviderRateLimited
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                logger.warning(
+                    "Audit provider rejected request",
+                    extra={"status_code": response.status_code},
+                )
+                raise ProviderError("Audit provider rejected the request", status_code=502) from exc
+            return response
+
+    raise _ProviderNetworkError  # pragma: no cover
 
 
 async def _request_gemini(request: AuditRequest, settings: Settings) -> AuditReport:
@@ -236,6 +340,7 @@ async def _request_gemini(request: AuditRequest, settings: Settings) -> AuditRep
             },
         },
         timeout_seconds=settings.timeout_seconds,
+        max_retries=settings.max_retries,
     )
     try:
         envelope: Any = response.json()
@@ -268,6 +373,7 @@ async def _request_openai_compatible(
             ],
         },
         timeout_seconds=settings.timeout_seconds,
+        max_retries=settings.max_retries,
     )
     try:
         envelope: Any = response.json()
@@ -289,16 +395,61 @@ async def _request_provider(
 
 async def audit(request: AuditRequest, settings: Settings | None = None) -> AuditResult:
     active_settings = settings or get_settings()
+
     if active_settings.api_key is None or active_settings.provider is None:
-        logger.info("No audit API key configured; using the deterministic fixture")
-        return AuditResult(report=load_fixture(), used_fixture=True)
+        if active_settings.fixture_fallback_enabled:
+            logger.info("No audit API key configured; using deterministic fixture")
+            return AuditResult(report=load_fixture(), used_fixture=True, secrets_redacted=0)
+        raise ProviderError("No audit provider API key is configured", status_code=503)
+
+    outbound_request = request
+    secrets_redacted = 0
+    if active_settings.scrub_secrets_enabled:
+        clean_spec, spec_redacted = scrub_secrets(request.specification)
+        clean_impl, impl_redacted = scrub_secrets(request.implementation)
+        secrets_redacted = spec_redacted + impl_redacted
+        if secrets_redacted > 0:
+            outbound_request = AuditRequest(
+                case_title=request.case_title,
+                specification=clean_spec,
+                implementation=clean_impl,
+            )
+            logger.warning(
+                "Redacted potential secrets before calling audit provider",
+                extra={"secrets_redacted": secrets_redacted, "provider": active_settings.provider},
+            )
 
     try:
-        report = await _request_provider(request, active_settings)
-    except (_ProviderRateLimited, _ProviderNetworkError, _ProviderParseError) as exc:
-        logger.warning(
-            "Audit provider fallback triggered (%s); using the deterministic fixture",
-            type(exc).__name__,
-        )
-        return AuditResult(report=load_fixture(), used_fixture=True)
-    return AuditResult(report=report, used_fixture=False)
+        report = await _request_provider(outbound_request, active_settings)
+    except _ProviderRateLimited as exc:
+        if active_settings.fixture_fallback_enabled:
+            logger.warning(
+                "Audit provider rate limited; using deterministic fixture",
+                extra={"provider": active_settings.provider},
+            )
+            return AuditResult(
+                report=load_fixture(), used_fixture=True, secrets_redacted=secrets_redacted
+            )
+        raise ProviderError("Audit provider rate limit exceeded", status_code=429) from exc
+    except _ProviderNetworkError as exc:
+        if active_settings.fixture_fallback_enabled:
+            logger.warning(
+                "Audit provider unreachable; using deterministic fixture",
+                extra={"provider": active_settings.provider},
+            )
+            return AuditResult(
+                report=load_fixture(), used_fixture=True, secrets_redacted=secrets_redacted
+            )
+        raise ProviderError("Audit provider is unavailable", status_code=503) from exc
+    except _ProviderParseError as exc:
+        if active_settings.fixture_fallback_enabled:
+            logger.warning(
+                "Audit provider returned invalid JSON/schema; using deterministic fixture",
+                extra={"provider": active_settings.provider},
+            )
+            return AuditResult(
+                report=load_fixture(), used_fixture=True, secrets_redacted=secrets_redacted
+            )
+        raise ProviderError("Audit provider returned malformed output", status_code=502) from exc
+
+    return AuditResult(report=report, used_fixture=False, secrets_redacted=secrets_redacted)
