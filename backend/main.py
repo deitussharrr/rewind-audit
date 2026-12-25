@@ -36,6 +36,11 @@ app.add_middleware(
 )
 
 
+@app.get("/health", tags=["operations"])
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
 @app.get("/healthz", tags=["operations"])
 async def healthcheck() -> dict[str, str]:
     return {"status": "ok"}

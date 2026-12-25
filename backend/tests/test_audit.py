@@ -13,11 +13,13 @@ from backend import main, verifier
 from backend.schemas import AuditReport
 from backend.verifier import (
     AuditResult,
+    _ProviderNetworkError,
     _ProviderParseError,
     _ProviderRateLimited,
 )
 
 FIXTURE_PATH = Path(__file__).parents[1] / "fixtures" / "sample_case.json"
+REPLAY_PATH = Path(__file__).parents[2] / "frontend" / "public" / "replay.json"
 REQUEST = {
     "case_title": "Checkout audit",
     "specification": "Checkout requires authentication.",
@@ -27,10 +29,28 @@ REQUEST = {
 
 @pytest.fixture(autouse=True)
 def clear_settings_cache(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    monkeypatch.setenv("AUDIT_API_KEY", "")
+    for var in (
+        "GEMINI_API_KEY",
+        "GEMINI_MODEL",
+        "GEMINI_API_URL",
+        "AUDIT_API_KEY",
+        "AUDIT_API_URL",
+        "AUDIT_MODEL",
+        "NVIDIA_API_KEY",
+        "OPENAI_API_KEY",
+    ):
+        monkeypatch.setenv(var, "")
     verifier.get_settings.cache_clear()
     yield
     verifier.get_settings.cache_clear()
+
+
+async def get_path(path: str) -> httpx.Response:
+    transport = httpx.ASGITransport(app=main.app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver"
+    ) as client:
+        return await client.get(path)
 
 
 async def post_json(
@@ -43,6 +63,30 @@ async def post_json(
         transport=transport, base_url="http://testserver"
     ) as client:
         return await client.post(path, json=payload, headers=headers)
+
+
+def test_health_endpoint_returns_ok() -> None:
+    response = asyncio.run(get_path("/health"))
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+def test_fixture_has_all_four_verdicts_and_mirrors_frontend_replay() -> None:
+    fixture_raw = FIXTURE_PATH.read_text(encoding="utf-8")
+    replay_raw = REPLAY_PATH.read_text(encoding="utf-8")
+    assert fixture_raw == replay_raw
+
+    report = AuditReport.model_validate_json(fixture_raw)
+    assert len(report.claims) == 4
+    assert {claim.verdict for claim in report.claims} == {
+        "VERIFIED",
+        "DRIFTED",
+        "UNSUPPORTED",
+        "ABSTAINED",
+    }
+    for claim in report.claims:
+        assert claim.evidence_quote.strip()
+        assert claim.patch_diff.strip()
 
 
 def test_missing_api_key_returns_exact_fixture_and_header() -> None:
@@ -74,8 +118,43 @@ def test_audit_rejects_out_of_range_confidence() -> None:
         AuditReport.model_validate(invalid_report)
 
 
-@pytest.mark.parametrize("provider_error", [_ProviderRateLimited(), _ProviderParseError()])
-def test_rate_limit_and_parse_error_use_fixture(
+def test_audit_rejects_invalid_verdict_and_drift_score() -> None:
+    bad_verdict = {
+        "case_title": "invalid",
+        "drift_score": 10,
+        "claims": [
+            {
+                "claim_id": "c1",
+                "statement": "A claim",
+                "verdict": "MAYBE",
+                "confidence": 0.5,
+                "evidence_quote": "evidence",
+                "patch_diff": "+ fix",
+            }
+        ],
+    }
+    bad_score = {
+        "case_title": "invalid",
+        "drift_score": 101,
+        "claims": [],
+    }
+    extra_field = {
+        "case_title": "invalid",
+        "drift_score": 10,
+        "claims": [],
+        "unexpected": True,
+    }
+
+    for payload in (bad_verdict, bad_score, extra_field):
+        with pytest.raises(ValueError):
+            AuditReport.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    "provider_error",
+    [_ProviderRateLimited(), _ProviderNetworkError(), _ProviderParseError()],
+)
+def test_provider_errors_use_fixture(
     monkeypatch: pytest.MonkeyPatch, provider_error: Exception
 ) -> None:
     monkeypatch.setenv("AUDIT_API_KEY", "test-token")
@@ -104,7 +183,7 @@ def test_rate_limit_and_parse_error_use_fixture(
         (200, {"choices": [{"message": {"content": "not valid json"}}]}),
     ],
 )
-def test_real_provider_rate_limit_and_invalid_json_fall_back(
+def test_openai_compatible_rate_limit_and_invalid_json_fall_back(
     monkeypatch: pytest.MonkeyPatch,
     status_code: int,
     content: dict[str, object],
@@ -133,7 +212,92 @@ def test_real_provider_rate_limit_and_invalid_json_fall_back(
     )
 
 
-def test_provider_success_parses_report(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_gemini_network_error_falls_back_to_fixture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    verifier.get_settings.cache_clear()
+
+    def raise_connect_error(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    transport = httpx.MockTransport(raise_connect_error)
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        verifier.httpx,
+        "AsyncClient",
+        lambda **kwargs: original_client(transport=transport, **kwargs),
+    )
+
+    result = asyncio.run(
+        verifier.audit(
+            verifier.AuditRequest.model_validate(REQUEST), verifier.get_settings()
+        )
+    )
+
+    assert result.used_fixture is True
+    assert result.report.model_dump(mode="json") == json.loads(
+        FIXTURE_PATH.read_text(encoding="utf-8")
+    )
+
+
+def test_gemini_success_uses_structured_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    verifier.get_settings.cache_clear()
+    expected = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["api_key_header"] = request.headers.get("x-goog-api-key")
+        captured["body"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": json.dumps(expected, ensure_ascii=False)}
+                            ]
+                        }
+                    }
+                ]
+            },
+            request=request,
+        )
+
+    transport = httpx.MockTransport(handler)
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        verifier.httpx,
+        "AsyncClient",
+        lambda **kwargs: original_client(transport=transport, **kwargs),
+    )
+
+    result = asyncio.run(
+        verifier.audit(
+            verifier.AuditRequest.model_validate(REQUEST), verifier.get_settings()
+        )
+    )
+
+    assert result.used_fixture is False
+    assert result.report.model_dump(mode="json") == expected
+    assert "generativelanguage.googleapis.com" in str(captured["url"])
+    assert captured["api_key_header"] == "test-gemini-key"
+    body = captured["body"]
+    assert isinstance(body, dict)
+    gen_config = body["generationConfig"]
+    assert isinstance(gen_config, dict)
+    assert gen_config["responseMimeType"] == "application/json"
+    assert "responseSchema" in gen_config
+
+
+def test_openai_compatible_success_parses_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("AUDIT_API_KEY", "test-token")
     verifier.get_settings.cache_clear()
     expected = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
@@ -165,8 +329,12 @@ def test_provider_success_parses_report(monkeypatch: pytest.MonkeyPatch) -> None
     assert result.report.model_dump(mode="json") == expected
 
 
-def test_live_result_sets_fixture_header_false(monkeypatch: pytest.MonkeyPatch) -> None:
-    report = AuditReport.model_validate(json.loads(FIXTURE_PATH.read_text(encoding="utf-8")))
+def test_live_result_sets_fixture_header_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report = AuditReport.model_validate(
+        json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    )
     monkeypatch.setattr(
         main,
         "audit",

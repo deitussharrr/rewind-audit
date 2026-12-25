@@ -1,15 +1,10 @@
 from __future__ import annotations
 
-from enum import StrEnum
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_serializer
 
-
-class Verdict(StrEnum):
-    VERIFIED = "VERIFIED"
-    DRIFTED = "DRIFTED"
-    UNSUPPORTED = "UNSUPPORTED"
-    ABSTAINED = "ABSTAINED"
+Verdict = Literal["VERIFIED", "DRIFTED", "UNSUPPORTED", "ABSTAINED"]
 
 
 class ContractModel(BaseModel):
@@ -27,8 +22,12 @@ class ClaimAudit(ContractModel):
 
 class AuditReport(ContractModel):
     case_title: str = Field(min_length=1, max_length=160)
-    drift_score: int = Field(ge=0, le=100, strict=True)
+    drift_score: float = Field(ge=0, le=100, allow_inf_nan=False)
     claims: list[ClaimAudit] = Field(max_length=100)
+
+    @field_serializer("drift_score")
+    def _serialize_drift_score(self, value: float) -> int | float:
+        return int(value) if value.is_integer() else value
 
 
 class AuditRequest(ContractModel):

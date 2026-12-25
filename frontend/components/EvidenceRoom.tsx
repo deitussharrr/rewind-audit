@@ -35,6 +35,8 @@ type AuditReport = {
   claims: ClaimAudit[];
 };
 
+const API_BASE_URL = (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000").replace(/\/+$/, "");
+
 const verdictStyles: Record<Verdict, { color: string; icon: typeof ShieldCheck }> = {
   VERIFIED: { color: "text-emerald-300", icon: ShieldCheck },
   DRIFTED: { color: "text-rose-300", icon: CircleX },
@@ -88,7 +90,10 @@ async function parseReport(response: Response): Promise<AuditReport> {
 }
 
 function DiffPreview({ patch }: { patch: string }) {
-  const lines = patch.split(/\r?\n/);
+  const rawLines = patch.split(/\r?\n/);
+  const lines = rawLines.some((line) => line.trim().length > 0)
+    ? rawLines
+    : ["  // No diff lines provided"];
 
   return (
     <div className="overflow-hidden rounded-lg border border-white/[0.08] bg-[#090b10]">
@@ -168,20 +173,37 @@ export default function EvidenceRoom() {
   }, []);
 
   const runAudit = useCallback(async () => {
+    const specText = specification.trim();
+    const implText = implementation.trim();
+    if (!specText || !implText) {
+      showNotice("Provide both specification and implementation text before running an audit.", "warning");
+      return;
+    }
+
     setLoading(true);
     setNotice("");
+    let response: Response;
     try {
-      const response = await fetch("http://localhost:8000/audit", {
+      response = await fetch(`${API_BASE_URL}/audit`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           case_title: report?.case_title ?? "RewindAudit review",
-          specification,
-          implementation,
+          specification: specText,
+          implementation: implText,
         }),
       });
+    } catch {
+      const restored = await loadReplay();
+      if (restored) showNotice("Backend unreachable; deterministic replay loaded.", "warning");
+      else showNotice("Backend unreachable and the replay fixture could not be loaded.", "error");
+      setLoading(false);
+      return;
+    }
+
+    try {
       const data = await parseReport(response);
-      const usedFixture = response.headers.get("X-Used-Fixture") === "true";
+      const usedFixture = response.headers.get("X-Used-Fixture")?.toLowerCase() === "true";
       setReport(data);
       setSelectedId(data.claims[0]?.claim_id ?? "");
       setSource(usedFixture ? "fixture" : "live");
@@ -191,10 +213,11 @@ export default function EvidenceRoom() {
         usedFixture ? "The API returned fixture data; replay mode is active." : "Live audit complete.",
         usedFixture ? "warning" : "info",
       );
-    } catch {
-      const restored = await loadReplay();
-      if (restored) showNotice("Audit unavailable; deterministic replay loaded.", "warning");
-      else showNotice("Audit failed and the replay fixture could not be loaded.", "error");
+    } catch (error) {
+      showNotice(
+        error instanceof Error ? error.message : "Audit API returned an invalid response.",
+        "error",
+      );
     } finally {
       setLoading(false);
     }
@@ -433,7 +456,9 @@ export default function EvidenceRoom() {
                       <Sparkles size={14} className="text-[#b6a1ff]" />
                       Evidence &amp; Abstention Reason
                     </div>
-                    <p className="text-[13px] leading-relaxed text-slate-300">{selectedClaim.evidence_quote}</p>
+                    <p className="text-[13px] leading-relaxed text-slate-300">
+                      {selectedClaim.evidence_quote.trim() || "No evidence quote returned by verifier."}
+                    </p>
                     <div className="mt-3 flex items-center justify-between gap-3 border-t border-white/[0.07] pt-3 text-xs text-slate-500">
                       <span>
                         {selectedClaim.verdict === "ABSTAINED" ? "Reason for abstention" : "Evidence quote"}
