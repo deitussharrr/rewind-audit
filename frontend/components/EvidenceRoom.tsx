@@ -13,10 +13,11 @@ import {
   LoaderCircle,
   Play,
   RotateCcw,
+  Save,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 type Verdict = "VERIFIED" | "DRIFTED" | "UNSUPPORTED" | "ABSTAINED";
 
@@ -35,59 +36,20 @@ type AuditReport = {
   claims: ClaimAudit[];
 };
 
+type SavedCase = {
+  id: string;
+  title: string;
+  specification: string;
+  implementation: string;
+  report: AuditReport | null;
+  source: "fixture" | "live" | null;
+  savedAt: string;
+};
+
 const USE_API_PROXY = process.env.NEXT_PUBLIC_USE_API_PROXY === "true";
 const API_BASE_URL = (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000").replace(/\/+$/, "");
 const AUDIT_ENDPOINT = USE_API_PROXY ? "/api/audit" : `${API_BASE_URL}/audit`;
-
-const SAMPLE_CASES = [
-  {
-    id: "auth-pr",
-    label: "Auth & Rate Limit PR",
-    case_title: "Auth v3 — login & reset audit",
-    specification: [
-      "1. Password reset tokens expire after 15 minutes.",
-      "2. Admin routes reject non-admin users with HTTP 403.",
-      "3. Failed login attempts are rate-limited to 5 per minute per IP.",
-      "4. Audit logs record the actor ID and request ID for privileged actions.",
-    ].join("\n"),
-    implementation: [
-      "export async function createResetToken(userId: string) {",
-      "  const expiresAt = Date.now() + 24 * 60 * 60 * 1000; // 24 hours",
-      "  return db.resetTokens.create({ userId, expiresAt });",
-      "}",
-      "",
-      "export function requireAdmin(req: Request, res: Response, next: NextFunction) {",
-      "  if (req.user?.role !== 'admin') return res.status(403).json({ error: 'Forbidden' });",
-      "  return next();",
-      "}",
-      "",
-      "export async function login(req: Request, res: Response) {",
-      "  return authService.verifyPassword(req.body.email, req.body.password);",
-      "}",
-      "",
-      "// Privileged actions emit events to an external logging service.",
-    ].join("\n"),
-  },
-  {
-    id: "checkout-v2",
-    label: "Checkout v2 Release",
-    case_title: "Checkout v2 — release candidate audit",
-    specification: [
-      "1. The checkout endpoint requires an authenticated user.",
-      "2. The cart total is recalculated from current product prices.",
-      "3. Failed payment attempts are retried up to three times.",
-      "4. Guest checkout preserves the shopper's email for order updates.",
-    ].join("\n"),
-    implementation: [
-      "router.post('/checkout', authorizeUser, loadCart, async (req, res) => {",
-      "  const total = cart.items.reduce((sum, item) => sum + item.snapshotPrice * item.quantity, 0);",
-      "  const payment = await gateway.charge(total);",
-      "  const customer = await identityProvider.resolve(req.session);",
-      "  return res.json({ total, payment, customer });",
-      "});",
-    ].join("\n"),
-  },
-] as const;
+const SAVED_CASES_KEY = "rewind-audit-saved-cases";
 
 const PLANNED_INTEGRATIONS = [
   { name: "GitHub Pull Requests", detail: "Post claim verdicts & inline patch diffs on every PR." },
@@ -104,25 +66,20 @@ const verdictStyles: Record<Verdict, { color: string; icon: typeof ShieldCheck }
   ABSTAINED: { color: "text-slate-300", icon: CircleHelp },
 };
 
-async function parseReport(response: Response): Promise<AuditReport> {
-  if (!response.ok) {
-    throw new Error(`Audit API returned ${response.status}`);
-  }
-
-  const value: unknown = await response.json();
+function isAuditReport(value: unknown): value is AuditReport {
   const validVerdicts: Verdict[] = ["VERIFIED", "DRIFTED", "UNSUPPORTED", "ABSTAINED"];
-  if (
-    typeof value !== "object" ||
-    value === null ||
-    !("case_title" in value) ||
-    !("drift_score" in value) ||
-    !("claims" in value) ||
-    typeof value.case_title !== "string" ||
-    typeof value.drift_score !== "number" ||
-    value.drift_score < 0 ||
-    value.drift_score > 100 ||
-    !Array.isArray(value.claims) ||
-    !value.claims.every(
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "case_title" in value &&
+    typeof value.case_title === "string" &&
+    "drift_score" in value &&
+    typeof value.drift_score === "number" &&
+    value.drift_score >= 0 &&
+    value.drift_score <= 100 &&
+    "claims" in value &&
+    Array.isArray(value.claims) &&
+    value.claims.every(
       (claim) =>
         typeof claim === "object" &&
         claim !== null &&
@@ -142,7 +99,37 @@ async function parseReport(response: Response): Promise<AuditReport> {
         "patch_diff" in claim &&
         typeof claim.patch_diff === "string",
     )
-  ) {
+  );
+}
+
+function isSavedCase(value: unknown): value is SavedCase {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "id" in value &&
+    typeof value.id === "string" &&
+    "title" in value &&
+    typeof value.title === "string" &&
+    "specification" in value &&
+    typeof value.specification === "string" &&
+    "implementation" in value &&
+    typeof value.implementation === "string" &&
+    "report" in value &&
+    (value.report === null || isAuditReport(value.report)) &&
+    "source" in value &&
+    (value.source === null || value.source === "fixture" || value.source === "live") &&
+    "savedAt" in value &&
+    typeof value.savedAt === "string"
+  );
+}
+
+async function parseReport(response: Response): Promise<AuditReport> {
+  if (!response.ok) {
+    throw new Error(`Audit API returned ${response.status}`);
+  }
+
+  const value: unknown = await response.json();
+  if (!isAuditReport(value)) {
     throw new Error("Audit API returned an invalid report");
   }
 
@@ -199,6 +186,24 @@ export default function EvidenceRoom() {
   const [caseTitle, setCaseTitle] = useState("");
   const [specification, setSpecification] = useState("");
   const [implementation, setImplementation] = useState("");
+  const [savedCases, setSavedCases] = useState<SavedCase[]>([]);
+  const [selectedCase, setSelectedCase] = useState("fixture");
+
+  useEffect(() => {
+    try {
+      const stored = window.localStorage.getItem(SAVED_CASES_KEY);
+      if (stored === null) return;
+
+      const parsed: unknown = JSON.parse(stored);
+      if (!Array.isArray(parsed) || !parsed.every(isSavedCase)) {
+        throw new Error("Saved cases are invalid in browser storage.");
+      }
+      setSavedCases(parsed);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not load saved cases.");
+      setNoticeTone("error");
+    }
+  }, []);
 
   const selectedClaim = useMemo(
     () => report?.claims.find((claim) => claim.claim_id === selectedId) ?? report?.claims[0],
@@ -224,6 +229,7 @@ export default function EvidenceRoom() {
       setSpecification(data.claims.map((claim) => `${claim.claim_id}: ${claim.statement}`).join("\n"));
       setImplementation(data.claims.map((claim) => `${claim.claim_id}: ${claim.evidence_quote}\n${claim.patch_diff}`).join("\n\n"));
       setSource("fixture");
+      setSelectedCase("fixture");
       setCopied(false);
       return true;
     } catch (error) {
@@ -283,6 +289,7 @@ export default function EvidenceRoom() {
       setReport(data);
       setSelectedId(data.claims[0]?.claim_id ?? "");
       setSource(usedFixture ? "fixture" : "live");
+      if (!selectedCase.startsWith("saved:")) setSelectedCase(usedFixture ? "fixture" : "live");
       if (!usedFixture) setLiveReport(data);
       setCopied(false);
       if (usedFixture) {
@@ -302,14 +309,7 @@ export default function EvidenceRoom() {
     } finally {
       setLoading(false);
     }
-  }, [caseTitle, implementation, loadReplay, report?.case_title, specification]);
-
-  const loadSampleInput = (sample: (typeof SAMPLE_CASES)[number]) => {
-    setCaseTitle(sample.case_title);
-    setSpecification(sample.specification);
-    setImplementation(sample.implementation);
-    showNotice(`Loaded "${sample.label}" — click Run Audit to verify.`);
-  };
+  }, [caseTitle, implementation, loadReplay, report?.case_title, selectedCase, specification]);
 
   const clearInputs = () => {
     setCaseTitle("");
@@ -317,8 +317,32 @@ export default function EvidenceRoom() {
     setImplementation("");
     setReport(null);
     setSelectedId("");
+    setSelectedCase("fixture");
     setCopied(false);
     setNotice("");
+  };
+
+  const saveCase = () => {
+    const id = selectedCase.startsWith("saved:") ? selectedCase.slice("saved:".length) : crypto.randomUUID();
+    const savedCase: SavedCase = {
+      id,
+      title: caseTitle.trim() || report?.case_title || "Untitled case",
+      specification,
+      implementation,
+      report,
+      source: report ? source : null,
+      savedAt: new Date().toISOString(),
+    };
+    const updatedCases = [savedCase, ...savedCases.filter((item) => item.id !== id)];
+
+    try {
+      window.localStorage.setItem(SAVED_CASES_KEY, JSON.stringify(updatedCases));
+      setSavedCases(updatedCases);
+      setSelectedCase(`saved:${id}`);
+      showNotice(`Saved "${savedCase.title}".`);
+    } catch (error) {
+      showNotice(error instanceof Error ? `Could not save case: ${error.message}` : "Could not save case.", "error");
+    }
   };
 
   const copyPatch = async () => {
@@ -347,12 +371,38 @@ export default function EvidenceRoom() {
   const switchCase = (value: string) => {
     if (value === "fixture") {
       void loadReplay();
-    } else if (liveReport) {
+      return;
+    }
+
+    if (value === "live") {
+      if (!liveReport) {
+        showNotice("No live audit result is available.", "warning");
+        return;
+      }
       setReport(liveReport);
       setSelectedId(liveReport.claims[0]?.claim_id ?? "");
       setSource("live");
+      setSelectedCase("live");
       setCopied(false);
       showNotice("Live audit result restored.");
+      return;
+    }
+
+    if (value.startsWith("saved:")) {
+      const savedCase = savedCases.find((item) => item.id === value.slice("saved:".length));
+      if (!savedCase) {
+        showNotice("That saved case could not be found.", "error");
+        return;
+      }
+      setCaseTitle(savedCase.title);
+      setSpecification(savedCase.specification);
+      setImplementation(savedCase.implementation);
+      setReport(savedCase.report);
+      setSelectedId(savedCase.report?.claims[0]?.claim_id ?? "");
+      setSource(savedCase.source ?? "fixture");
+      setSelectedCase(value);
+      setCopied(false);
+      showNotice(`Loaded "${savedCase.title}".`);
     }
   };
 
@@ -376,18 +426,28 @@ export default function EvidenceRoom() {
               <span className="relative min-w-0">
                 <select
                   aria-label="Case switcher"
-                  value={source === "live" && liveReport ? "live" : "fixture"}
+                  value={selectedCase}
                   onChange={(event) => switchCase(event.target.value)}
                   className="max-w-full appearance-none truncate rounded-md border border-white/[0.09] bg-[#10131a] py-2 pl-2.5 pr-8 text-xs text-slate-200 outline-none transition hover:border-white/20 focus:border-[#7f5af0]/60"
                 >
-                  <option value="fixture">Replay fixture · {replayReport?.case_title ?? "Loading…"}</option>
+                  <option value="fixture">Replay fixture · {replayReport?.case_title ?? "Replay fixture"}</option>
                   {liveReport && <option value="live">Live result · {liveReport.case_title}</option>}
+                  {savedCases.map((savedCase) => (
+                    <option key={savedCase.id} value={`saved:${savedCase.id}`}>Saved · {savedCase.title}</option>
+                  ))}
                 </select>
                 <ChevronDown size={13} className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500" />
               </span>
             </label>
           </div>
           <nav aria-label="Audit actions" className="flex items-center gap-2">
+            <button
+              onClick={saveCase}
+              disabled={!caseTitle.trim() && !specification.trim() && !implementation.trim() && !report}
+              className="flex items-center gap-2 rounded-md border border-white/[0.1] bg-white/[0.025] px-3 py-2 text-xs font-medium text-slate-300 transition hover:bg-white/[0.07] disabled:opacity-50"
+            >
+              <Save size={14} /> <span className="hidden sm:inline">Save case</span>
+            </button>
             <button
               onClick={() => void loadReplay()}
               disabled={loading}
@@ -461,17 +521,6 @@ export default function EvidenceRoom() {
               </label>
               <div className="flex flex-wrap items-center justify-between gap-2 md:col-span-2">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Samples</span>
-                  {SAMPLE_CASES.map((sample) => (
-                    <button
-                      key={sample.id}
-                      type="button"
-                      onClick={() => loadSampleInput(sample)}
-                      className="rounded-md border border-white/[0.1] bg-white/[0.03] px-2.5 py-1.5 text-[11px] font-medium text-slate-300 transition hover:border-[#7f5af0]/50 hover:text-white"
-                    >
-                      Load {sample.label}
-                    </button>
-                  ))}
                   {(specification || implementation || caseTitle) && (
                     <button
                       type="button"
