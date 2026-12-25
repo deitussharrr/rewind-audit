@@ -513,6 +513,52 @@ def test_oversized_payload_rejected_with_413(
     assert response.status_code == 413
 
 
+def test_nvidia_qwen4_defaults_and_strips_think_and_fences(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-test-key")
+    verifier.get_settings.cache_clear()
+    expected = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["auth"] = request.headers.get("authorization")
+        captured["body"] = json.loads(request.content.decode("utf-8"))
+        wrapped = (
+            "<think>Evaluating claims carefully.</think>\n"
+            f"```json\n{json.dumps(expected, ensure_ascii=False)}\n```"
+        )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": wrapped}}]},
+            request=request,
+        )
+
+    transport = httpx.MockTransport(handler)
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        verifier.httpx,
+        "AsyncClient",
+        lambda **kwargs: original_client(transport=transport, **kwargs),
+    )
+
+    result = asyncio.run(
+        verifier.audit(
+            verifier.AuditRequest.model_validate(REQUEST), verifier.get_settings()
+        )
+    )
+
+    assert result.used_fixture is False
+    assert result.report.model_dump(mode="json") == expected
+    assert captured["url"] == "https://integrate.api.nvidia.com/v1/chat/completions"
+    assert captured["auth"] == "Bearer nvapi-test-key"
+    body = captured["body"]
+    assert isinstance(body, dict)
+    assert body["model"] == "qwen/qwen4-35b-a3b"
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+
+
 def test_openai_compatible_success_parses_report(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

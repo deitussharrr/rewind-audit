@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import random
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -24,7 +25,10 @@ DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 DEFAULT_OPENAI_API_URL = "https://api.openai.com/v1/chat/completions"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 DEFAULT_NVIDIA_API_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
-DEFAULT_NVIDIA_MODEL = "meta/llama-3.1-70b-instruct"
+DEFAULT_NVIDIA_MODEL = "qwen/qwen4-35b-a3b"
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
 
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
@@ -352,26 +356,39 @@ async def _request_gemini(request: AuditRequest, settings: Settings) -> AuditRep
         raise _ProviderParseError from exc
 
 
+def _clean_json_text(content: str) -> str:
+    """Strip optional reasoning blocks or Markdown code fences around JSON output."""
+    cleaned = _THINK_BLOCK_RE.sub("", content).strip()
+    fence_match = _CODE_FENCE_RE.match(cleaned)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+    return cleaned
+
+
 async def _request_openai_compatible(
     request: AuditRequest, settings: Settings
 ) -> AuditReport:
     assert settings.api_key is not None
     system_prompt, user_content = _build_prompts(request)
+    payload: dict[str, Any] = {
+        "model": settings.model,
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ],
+    }
+    if "integrate.api.nvidia.com" in settings.api_url and "qwen" in settings.model.lower():
+        # Prefer fast, clean JSON output without verbose reasoning preamble.
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
     response = await _post_json(
         settings.api_url,
         headers={
             "Authorization": f"Bearer {settings.api_key.get_secret_value()}",
             "Content-Type": "application/json",
         },
-        payload={
-            "model": settings.model,
-            "temperature": 0,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ],
-        },
+        payload=payload,
         timeout_seconds=settings.timeout_seconds,
         max_retries=settings.max_retries,
     )
@@ -380,7 +397,7 @@ async def _request_openai_compatible(
         content = envelope["choices"][0]["message"]["content"]
         if not isinstance(content, str):
             raise TypeError("Provider content must be a JSON string")
-        return AuditReport.model_validate_json(content)
+        return AuditReport.model_validate_json(_clean_json_text(content))
     except (json.JSONDecodeError, KeyError, IndexError, TypeError, ValidationError) as exc:
         raise _ProviderParseError from exc
 

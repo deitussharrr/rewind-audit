@@ -56,11 +56,15 @@ No API key is required to run end-to-end — without `GEMINI_API_KEY` (or a fall
 Add a key to `.env` (never committed):
 
 ```env
+# Option A: NVIDIA NIM with Qwen4 35B (auto-configured)
+NVIDIA_API_KEY=nvapi-your_key
+
+# Option B: Google Gemini structured JSON output
 GEMINI_API_KEY=your_gemini_api_key
 GEMINI_MODEL=gemini-2.5-flash
 ```
 
-OpenAI-compatible / NVIDIA NIM providers are also supported via `AUDIT_API_KEY`, `NVIDIA_API_KEY`, or `OPENAI_API_KEY`.
+When using `NVIDIA_API_KEY`, RewindAudit automatically targets `https://integrate.api.nvidia.com/v1/chat/completions` with `qwen/qwen4-35b-a3b` (`enable_thinking: false` for fast, clean JSON). OpenAI-compatible endpoints are also supported via `AUDIT_API_KEY`, `AUDIT_API_URL`, and `AUDIT_MODEL`.
 
 ## API Contract
 
